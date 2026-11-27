@@ -205,6 +205,14 @@ export const inboundSchema = z.strictObject({
   snapshot: z.array(z.looseObject({})).max(50).optional(),
   // 媒体指导清单（媒体管道 v2）：与 message.media（旧格式）并存，顶层清单是登记依据。
   media: z.array(mediaGuideSchema).max(64).optional(),
+  // 会话窗口快照（wx 统一窗口模式）：上行消息附带同会话最近 N 条上下文（含未触发
+  // 上行的群消息/连发消息），供 prompt 注入「会话最近上下文」块。optional 保证
+  // 新旧 bridge↔gateway 任意组合不拒收（strictObject 契约，先升级网关再升级桥接）。
+  window: z.array(z.strictObject({
+    senderName: z.string().max(64),
+    text: z.string().max(200),
+    ts: z.number().int().nonnegative(),
+  })).max(10).optional(),
   // 兼容草案；网关以 HTTP 头为准（见文件头第 2 条）。
   auth: authSchema.optional(),
 });

@@ -76,6 +76,29 @@ test('inbound: 未知字段与坏类型被拒绝（strict）', () => {
   assert.throws(() => parseInbound(baseEnvelope({ v: 2 })), ContractError);
 });
 
+test('inbound: window 窗口快照（wx 统一窗口模式）合法通过，超限被拒', () => {
+  // 合法：≤10 条、字段齐全（秒级 ts）
+  const win = Array.from({ length: 10 }, (_, i) => ({
+    senderName: `用户${i}`, text: `历史消息 ${i}`, ts: NOW - 10 + i,
+  }));
+  const ok = parseInbound(baseEnvelope({ platform: 'wx', window: win }));
+  assert.equal(ok.window.length, 10);
+  assert.equal(ok.window[0].senderName, '用户0');
+  // 缺省（旧版 bridge）：不拒收
+  assert.equal(parseInbound(baseEnvelope()).window, undefined);
+  // 超限：11 条被拒
+  assert.throws(() => parseInbound(baseEnvelope({
+    platform: 'wx', window: [...win, { senderName: 'x', text: 'y', ts: NOW }],
+  })), ContractError);
+  // 坏形状：缺 ts / 超长 text 被拒
+  assert.throws(() => parseInbound(baseEnvelope({
+    platform: 'wx', window: [{ senderName: 'a', text: 'b' }],
+  })), ContractError);
+  assert.throws(() => parseInbound(baseEnvelope({
+    platform: 'wx', window: [{ senderName: 'a', text: 'c'.repeat(201), ts: NOW }],
+  })), ContractError);
+});
+
 test('inbound: 合成唤醒事件（kind=event + wake）通过，坏标记被拒绝', () => {
   const event = parseInbound(baseEnvelope({
     kind: 'event',

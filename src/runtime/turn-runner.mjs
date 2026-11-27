@@ -113,13 +113,23 @@ function syntheticEventPrompt(envelope) {
 function fallbackPrompt(record) {
   // P1 占位：P2 的 ContextAssembler（persona/memory/snapshot/时间）会整体替换。
   // 保留信封关键字段，保证灰度会话在 P2 上线前也能产出可用的 turn。
-  const { conversation, message } = record.envelope ?? {};
+  const { conversation, message, window } = record.envelope ?? {};
   const where = conversation?.kind === 'group' ? `群 ${conversation.id}` : `会话 ${conversation?.id ?? '?'}`;
-  return [
+  const lines = [
     `【平台消息】${where}`,
     `发送者：${message?.sender?.name ?? '未知'}（${message?.sender?.id ?? '?'}）`,
-    `内容：${message?.text ?? ''}`,
-  ].join('\n');
+  ];
+  // 会话窗口快照（wx 统一窗口模式）：注入触发消息之前的同会话上下文，
+  // 让模型看到对方连发了什么/群里在聊什么。时间正序、排除触发消息自身。
+  if (Array.isArray(window) && window.length > 0) {
+    lines.push('【会话最近上下文】（按时间正序，本条触发消息不在其中）');
+    for (const w of window) {
+      const time = w.ts > 0 ? new Date(w.ts * 1000).toISOString().slice(5, 16).replace('T', ' ') : '';
+      lines.push(`- ${w.senderName}${time ? ` ${time}` : ''}：${w.text}`);
+    }
+  }
+  lines.push(`内容：${message?.text ?? ''}`);
+  return lines.join('\n');
 }
 
 export function createTurnRunner({

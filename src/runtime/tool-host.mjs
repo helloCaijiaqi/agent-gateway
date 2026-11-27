@@ -144,6 +144,8 @@ export function createToolHost({
     const registeredTool = action ? null : (serviceTools?.resolveTool?.(tool) ?? null);
     if (!action && !registeredTool) {
       metrics?.inc('gateway_tool_total', { tool, result: 'unsupported' });
+      // 2026-11-27 排障补日志：unknown tool 静默失败曾导致 wx 发送链无痕迹可查
+      logger?.(`tool-host: unknown tool "${tool}" (turn ${turnId ?? '?'}, calls=${entry?.calls ?? 0})`);
       return { ok: false, error: { code: 'E_UNSUPPORTED', message: `unknown tool: ${tool}` } };
     }
     // 2026-11-22 修复：decorator/filter 登记工具是管线内部步骤，模型直调一律
@@ -247,6 +249,7 @@ export function createToolHost({
       return { ok: true, data: outcome.receipt ?? null };
     }
     if (outcome.degraded) logger(`tool "${tool}" degraded (${outcome.code}): ${outcome.message}`);
+    else logger(`tool "${tool}" failed (${outcome.code ?? 'E_INTERNAL'}): ${outcome.message ?? 'tool call failed'}`);
     return {
       ok: false,
       error: { code: outcome.code ?? 'E_INTERNAL', message: outcome.message ?? 'tool call failed' },

@@ -20,6 +20,11 @@ const envelope = {
     sender: { id: 'wxid_q2r28tywkc0k22', name: 'probe', roles: ['member'] },
     text: '【链路探测】请回复「链路通」三个字。',
   },
+  // 统一窗口模式：模拟驱动采集的同会话最近上下文（验证 prompt 注入）
+  window: [
+    { senderName: 'probe', text: '窗口验证消息一：你好呀', ts: Math.floor(Date.now() / 1000) - 120 },
+    { senderName: 'probe', text: '窗口验证消息二：在忙吗', ts: Math.floor(Date.now() / 1000) - 60 },
+  ],
 };
 
 const body = JSON.stringify(envelope);
