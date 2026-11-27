@@ -164,6 +164,7 @@ export async function main() {
       { createWebSearchExecutor },
       { createMediaSendExecutor },
       { createAdapterToolsExecutor, fetchAdapterManifest },
+      { createAdapterManifestRetry },
       { createVoicePersonaProvider },
       { createSessionSave }] = await Promise.all([
       import('./runtime/dsh-client.mjs'),
@@ -177,6 +178,7 @@ export async function main() {
       import('./executors/web-search.mjs'),
       import('./executors/media-send.mjs'),
       import('./executors/adapter-tools/index.mjs'),
+      import('./runtime/adapter-tools-retry.mjs'), // 适配器清单补扫（启动顺序竞态自愈）
       import('./executors/rolecard-renderer.mjs'), // createVoicePersonaProvider：TTS 角色身份链路
       import('./runtime/memory-ingest.mjs'), // createSessionSave：会话缓冲管理器
     ]);
@@ -304,6 +306,26 @@ export async function main() {
       // 单个消费端失败 = 该平台没有工具面（记日志，不阻塞启动）；全部失败 = 不注册。
       // 新平台接入只动 adapter-tools/（平台子文件夹 + index.mjs 注册表一行），本文件不再改。
       const fetched = [];
+      const skippedAdapters = [];
+      // P5 回路链钩子（启动装配与补扫装配共用同一份闭包）：
+      // 发送动作外发文本在 POST /v1/actions 前过 returnPipelines
+      //（deliverAction 拦截点：drop 拦截 / 改写 / fail-safe 原文照发）。
+      // pipeline 为 null（GATEWAY_PIPELINE=off 回滚）时钩子缺省不拦截。
+      const returnPipelineHook = pipeline
+        ? async ({ consumerId, sessionKey, turnId, text }) => {
+            const result = await pipeline.runReturn({ consumerId, sessionKey, turnId, text });
+            if (result.ok === false) {
+              logger(`return pipeline error (${consumerId}): ${result.error ?? 'unknown'} — deliver original`);
+              return { verdict: 'pass', text };
+            }
+            if (result.verdict === 'drop') {
+              logger(`return pipeline (${consumerId}) dropped outbound text (${text.length}c)${result.reason ? `: ${result.reason}` : ''}`);
+            } else if (result.text !== text) {
+              logger(`return pipeline (${consumerId}) rewrote outbound text: ${text.length}c -> ${result.text.length}c`);
+            }
+            return { verdict: result.verdict, text: result.text, degraded: result.degraded };
+          }
+        : null;
       for (const adapter of (serviceRegistry?.consumers?.() ?? []).filter((entry) => entry.callbackBase)) {
         try {
           fetched.push({
@@ -316,6 +338,7 @@ export async function main() {
           });
         } catch (error) {
           logger(`adapter tools skipped (${adapter.id}): ${error?.message ?? error}`);
+          skippedAdapters.push(adapter.id);
         }
       }
       if (fetched.length > 0) {
@@ -324,27 +347,33 @@ export async function main() {
           logger,
           // 投递载体：WS 优先 / HTTP 兜底（WS 通道常驻，无传输层开关）。
           deliver: deliverActionWithWs,
-          // P5 回路链：发送动作外发文本在 POST /v1/actions 前过 returnPipelines
-          //（deliverAction 拦截点：drop 拦截 / 改写 / fail-safe 原文照发）。
-          // pipeline 为 null（GATEWAY_PIPELINE=off 回滚）时钩子缺省不拦截。
-          returnPipeline: pipeline
-            ? async ({ consumerId, sessionKey, turnId, text }) => {
-                const result = await pipeline.runReturn({ consumerId, sessionKey, turnId, text });
-                if (result.ok === false) {
-                  logger(`return pipeline error (${consumerId}): ${result.error ?? 'unknown'} — deliver original`);
-                  return { verdict: 'pass', text };
-                }
-                if (result.verdict === 'drop') {
-                  logger(`return pipeline (${consumerId}) dropped outbound text (${text.length}c)${result.reason ? `: ${result.reason}` : ''}`);
-                } else if (result.text !== text) {
-                  logger(`return pipeline (${consumerId}) rewrote outbound text: ${text.length}c -> ${result.text.length}c`);
-                }
-                return { verdict: result.verdict, text: result.text, degraded: result.degraded };
-              }
-            : null,
+          returnPipeline: returnPipelineHook,
         });
         executorRegistry.add(adapterTools);
         logger(`adapter tools ready: ${adapterTools.tools.length} tools across ${fetched.length} adapter(s)`);
+      }
+      // 启动顺序竞态自愈（2026-11-28）：skipped 适配器（典型：bridge 尚未启动）
+      // 不再永久缺失——后台补扫已注册消费端，拉到清单即增量装配 executor
+      // （chat_<platform>_* 命名空间隔离无冲突；/v1/tools 实时汇总即时生效），
+      // 全部成功后自动停止。
+      if (skippedAdapters.length > 0) {
+        createAdapterManifestRetry({
+          consumers: () => serviceRegistry?.consumers?.() ?? [],
+          fetchManifest: fetchAdapterManifest,
+          assemble: (adapter, manifest) => {
+            const ex = createAdapterToolsExecutor({
+              adapters: [{ adapter, manifest }],
+              logger,
+              deliver: deliverActionWithWs,
+              returnPipeline: returnPipelineHook,
+            });
+            executorRegistry.add(ex);
+          },
+          initialPending: skippedAdapters,
+          timeoutMs: config.tools.manifestTimeoutMs,
+          intervalMs: config.tools.manifestRetryIntervalMs,
+          logger,
+        }).start();
       }
       // 阶段 3：联网搜索收编（内置清单能力，非适配器来源）。凭据缺失 = 跳过注册
       // （宁可缺工具），模型工具面不会出现一个必然失败的 chat_web_search。

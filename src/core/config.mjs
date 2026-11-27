@@ -313,10 +313,17 @@ export function loadConfig({ env = process.env, stateDir } = {}) {
     // 清单拉取超时：适配器起得比网关慢是常态，超时只影响「本次装配有没有工具面」，
     // 不应把网关启动拖死，所以默认给一个短窗口。
     manifestTimeoutMs: Number(env.GATEWAY_TOOL_MANIFEST_TIMEOUT_MS ?? 5000),
+    // 适配器清单补扫间隔（2026-11-28）：启动拉取失败的适配器后台重扫，
+    // 全部成功后停止。0/负值回落默认。
+    manifestRetryIntervalMs: Number(env.GATEWAY_TOOL_MANIFEST_RETRY_INTERVAL_MS ?? 30_000),
   };
   if (!Number.isSafeInteger(tools.manifestTimeoutMs)
     || tools.manifestTimeoutMs < 100 || tools.manifestTimeoutMs > 60_000) {
     throw new Error(`GATEWAY_TOOL_MANIFEST_TIMEOUT_MS must be an integer in [100, 60000], got "${env.GATEWAY_TOOL_MANIFEST_TIMEOUT_MS}"`);
+  }
+  if (!Number.isSafeInteger(tools.manifestRetryIntervalMs)
+    || tools.manifestRetryIntervalMs < 1_000 || tools.manifestRetryIntervalMs > 600_000) {
+    tools.manifestRetryIntervalMs = 30_000;
   }
 
   // ── 阶段 3 联网搜索收编（chat_web_search，内置清单、非适配器来源）─────────

@@ -121,11 +121,34 @@ function fallbackPrompt(record) {
   ];
   // 会话窗口快照（wx 统一窗口模式）：注入触发消息之前的同会话上下文，
   // 让模型看到对方连发了什么/群里在聊什么。时间正序、排除触发消息自身。
+  // 呈现格式对齐 qq 快照视图（compactModelMessage）：本地钟 HH:MM（跨天
+  // MM-DD HH:MM）+ ago 相对时间分档（s/m/h/d）+ 头部 now 锚点。
   if (Array.isArray(window) && window.length > 0) {
+    const nowSec = Date.now() / 1000;
+    const fmtAt = (ts) => {
+      const d = new Date(ts * 1000);
+      const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      const now = new Date();
+      const sameDay = d.getFullYear() === now.getFullYear()
+        && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+      return sameDay ? hm : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm}`;
+    };
+    const fmtAgo = (ts) => {
+      const s = Math.max(0, Math.round(nowSec - ts));
+      if (s < 60) return `${s}s`;
+      if (s < 3600) return `${Math.round(s / 60)}m`;
+      if (s < 86400) return `${Math.round(s / 3600)}h`;
+      return `${Math.round(s / 86400)}d`;
+    };
     lines.push('【会话最近上下文】（按时间正序，本条触发消息不在其中）');
     for (const w of window) {
-      const time = w.ts > 0 ? new Date(w.ts * 1000).toISOString().slice(5, 16).replace('T', ' ') : '';
-      lines.push(`- ${w.senderName}${time ? ` ${time}` : ''}：${w.text}`);
+      const at = w.ts > 0 ? `${fmtAt(w.ts)} ` : '';
+      const ago = w.ts > 0 ? `（${fmtAgo(w.ts)}前）` : '';
+      lines.push(`- ${at}${w.senderName}：${w.text}${ago}`);
+    }
+    const newest = window[window.length - 1];
+    if (newest?.ts > 0) {
+      lines.push(`（当前时间 ${fmtAt(nowSec)}，最后一条上下文距今 ${fmtAgo(newest.ts)}）`);
     }
   }
   lines.push(`内容：${message?.text ?? ''}`);
