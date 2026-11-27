@@ -1,5 +1,6 @@
 node_modules/
 state/
+logs/
 *.log
 .playwright-cli/
 .codebuddy/

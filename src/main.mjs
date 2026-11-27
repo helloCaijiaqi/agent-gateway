@@ -402,9 +402,10 @@ export async function main() {
       toolHost = createToolHost({
         executorRegistry,
         serviceTools,
-        // TTS 角色身份链路（2026-11-26）：rolecard-mcp 当前卡名+aliases 运行时拉取，
-        // 代理 chat_voice_synthesize 时注入 personaKeywords——角色身份不写死配置。
-        voicePersonaProvider: createVoicePersonaProvider({ logger }),
+        // TTS 角色身份链路（2026-11-26；2026-11-27 解耦）：rolecard-mcp 当前卡名+
+        // aliases 经服务登记唯一信封（callServiceTool）拉取，注入 personaKeywords——
+        // 角色身份不写死配置。null = 不注入（rolecard 未登记/不可用时静默跳过）。
+        voicePersonaProvider: createVoicePersonaProvider({ serviceRegistry, logger }),
         memoryIngest: sessionSave,
         logger,
         maxCallsPerTurn: config.tools.maxCallsPerTurn,

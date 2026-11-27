@@ -416,14 +416,20 @@ test('覆盖完整性：孤儿条目 / 孤儿模块都拒绝装配（决策 12 �
   );
 });
 
-test('骨架：wx 注册表为空时装配显式拒绝（清单落地前不暴露半套目录）', () => {
+test('P4 落地：wx 注册表非空且与 wechat-bridge 清单最小集一致（三动作 1:1）', () => {
+  // 2026-11-27 P4：wx 能力面落地（send_text/reply/send_message），空占位退役。
+  // 「空注册表显式拒绝」的不变量仍由 common/executor 装配时孤儿检测保底——
+  // 此处断言注册表与清单最小集的 1:1 对应关系。
   const wxAdapter = { id: 'wx-main', platform: 'wx', secret: SECRET, callbackBase: 'http://127.0.0.1:9' };
-  const wxManifest = { v: 1, platform: 'wx', actions: [{ type: 'get_unread', summary: 'x', kind: 'read' }] };
-  assert.throws(
-    () => createAdapterToolsExecutor({ adapters: [{ adapter: wxAdapter, manifest: wxManifest }], logger: () => {} }),
-    /no capability registry/,
-  );
-  assert.equal(WX_CAPABILITIES.length, 0);
+  const wxManifest = { v: 1, platform: 'wx', actions: [
+    { type: 'send_text', summary: 'x', kind: 'write' },
+    { type: 'reply', summary: 'x', kind: 'write' },
+    { type: 'send_message', summary: 'x', kind: 'write' },
+  ] };
+  const executor = createAdapterToolsExecutor({ adapters: [{ adapter: wxAdapter, manifest: wxManifest }], logger: () => {} });
+  assert.ok(executor, 'wx 平台装配应成功（P4 前此处 throw no capability registry）');
+  const types = WX_CAPABILITIES.map((c) => c.type).sort();
+  assert.deepEqual(types, ['reply', 'send_message', 'send_text']);
 });
 
 // ── 清单拉取 ────────────────────────────────────────────────────────────────

@@ -1,103 +1,22 @@
 /**
- * rolecard-mcp 人格块渲染客户端（V2 P3）。
+ * TTS 角色身份链路（2026-11-27 解耦重构：经服务登记唯一信封）。
  *
- * 来源：原 rolecard-tools.mjs 中的 client/renderer 随内置 chat_role_* 工具面
- * 一并退役——工具面改由服务登记文件声明、经 ToolHost 服务执行器动态路由
- * （docs/design/GATEWAY_V2_REFACTOR.md §3/§4 P3）。persona 内置管线步骤
- * （退役前的回退形态，shadow-cutover 后删除）仍需要这份 renderer，所以单独
- * 保留在此，与 executor 契约（executor-interface）解耦。
+ * voicePersonaProvider 由 tool-host 代理 chat_voice_synthesize 时调用，拉当前
+ * 角色卡名 + frontmatter aliases 作为 personaKeywords 注入调用链
+ * （DSH→gateway→memory），角色身份随当前卡切换自动跟随，不写死配置。
  *
- * 分层：只依赖 node: 内置 + shared/http-client（与 memory-tools 时代的口径一致）。
+ * 服务访问纪律（与 media-send / console rolecardAdmin 对齐）：一律经
+ * serviceRegistry.callServiceTool（POST /v1/tools/call + HMAC 验签的
+ * 服务间唯一信封），服务按工具路由发现（registeredTools 找 chat_role_list
+ * 的 serviceId，不写死 id）——登记热加载/卸载即刻生效。历史上本文件曾直连
+ * rolecard-mcp（写死 127.0.0.1:7182 + 跨仓读 ../rolecard-mcp/state/http-token），
+ * 已随 P3 服务登记架构统一删除。
+ *
+ * 失败纪律：未登记/调用失败 → 60s 负缓存 + null（TTS 链路退化为不注入
+ * personaKeywords，memory 侧按当前人设自动匹配音色兜底），绝不硬失败。
+ *
+ * 分层：只依赖 node: 内置，无 http-client（信封由 serviceRegistry 承担）。
  */
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createHttpClient } from '../shared/http-client.mjs';
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DEFAULT_TIMEOUT_MS = 8000;
-const BREAKER_FAILURES = 3;
-const BREAKER_COOLDOWN_MS = 60 * 1000;
-
-function readTokenFile(candidates) {
-  for (const file of candidates.filter(Boolean)) {
-    try {
-      const value = fs.readFileSync(file, 'utf8').trim();
-      if (value) return value;
-    } catch { /* 缺令牌时由服务端决定是否校验 */ }
-  }
-  return '';
-}
-
-/** rolecard-mcp 上游客户端（连接走共享 http-client；熔断内置，调用方按需 noteFailure）。 */
-export function createRolecardClient({
-  baseUrl,
-  token,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
-  logger = () => {},
-} = {}) {
-  const resolvedBaseUrl = String(baseUrl ?? process.env.ROLECARD_MCP_URL ?? 'http://127.0.0.1:7182').replace(/\/+$/, '');
-  const resolvedToken = String(token ?? process.env.ROLECARD_MCP_TOKEN ?? '')
-    || readTokenFile([path.resolve(ROOT, '..', 'rolecard-mcp', 'state', 'http-token')]);
-
-  let failures = 0;
-  let disabledUntil = 0;
-  let openCount = 0;
-
-  function available() {
-    return Date.now() >= disabledUntil;
-  }
-
-  function noteFailure(error) {
-    failures += 1;
-    if (failures < BREAKER_FAILURES) return;
-    openCount += 1;
-    disabledUntil = Date.now() + BREAKER_COOLDOWN_MS * Math.min(openCount, 10);
-    failures = 0;
-    logger?.(`rolecard-mcp 连续失败，熔断 ${Math.round((disabledUntil - Date.now()) / 1000)}s（${error?.message ?? error}）`);
-  }
-
-  const http = createHttpClient({ baseUrl: resolvedBaseUrl, timeoutMs });
-
-  async function request(route, { method = 'POST', query = {}, body = {} } = {}) {
-    if (!available()) throw new Error('rolecard-mcp circuit open');
-    const pathname = method === 'GET'
-      ? `${route}?${new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)])).toString()}`
-      : route;
-    const res = await http.request(method, pathname, method === 'POST' ? body : undefined, {
-      headers: resolvedToken ? { 'x-mcp-token': resolvedToken } : {},
-    });
-    if (!res.ok) {
-      throw new Error(res.status === 0
-        ? `rolecard-mcp ${route}: ${res.error}`
-        : `rolecard-mcp ${route} -> HTTP ${res.status}${res.body?.error ? `: ${res.body.error}` : ''}`);
-    }
-    failures = 0;
-    disabledUntil = 0;
-    return res.body;
-  }
-
-  return { request, available, noteFailure };
-}
-
-/**
- * persona 渲染器（装配点注入 persona section 用）：拉人格块文本，
- * 空文本返回 null（section 缺席）；失败原样抛出（section 记 degraded）。
- */
-export function createRolecardRenderer(options = {}) {
-  const client = createRolecardClient(options);
-  return async function renderPersona() {
-    try {
-      const data = await client.request('/api/blocks/render', { body: { mode: 'v1' } });
-      const blocks = Array.isArray(data?.blocks) ? data.blocks : [];
-      const persona = blocks.find((block) => block?.name === '人格')?.text ?? '';
-      return persona.trim() || null;
-    } catch (error) {
-      client.noteFailure(error);
-      throw error;
-    }
-  };
-}
 
 /**
  * 从角色卡 frontmatter 解析 aliases 列表（可选数据约定，2026-11-26 TTS 角色链路）：
@@ -132,39 +51,65 @@ export function parseRolecardAliases(content) {
   return source.map((s) => String(s ?? '').trim()).filter(Boolean);
 }
 
+const DEFAULT_TTL_MS = 60_000;
+
 /**
- * TTS 角色 身份提供者（2026-11-26 链路传递，不写死配置）：
- * gateway tool-host 代理 chat_voice_synthesize 时拉当前角色卡名 + frontmatter aliases
- * 作为 personaKeywords 注入调用链（DSH→gateway→memory），角色身份随 current-role.json
- * 切换自动跟随。60s TTL 缓存；rolecard-mcp 不可用/未设置当前卡时返回 null（静默跳过，
- * 熔断复用 client 既有机制）。
+ * 当前卡名 current 形状归一（store.current() 可能是字符串或 {name} 对象）。
+ */
+function normalizeCurrent(current) {
+  return String(current?.name ?? current ?? '').trim();
+}
+
+/**
+ * TTS 角色身份提供者：每次调用现查登记表解析 rolecard 服务 id（不缓存服务
+ * 路由——登记热切换即刻生效），数据流 chat_role_list（current）→
+ * chat_role_detail（content→frontmatter aliases）→ keywords=[卡名, ...aliases]。
+ * 60s TTL 正缓存 + 同周期负缓存（失败不重试风暴）；rolecard 未登记/不可用时
+ * 返回 null（静默跳过注入），sessionKey 用固定内部键（与 console:rolecard-admin
+ * 同风格，与消息会话无关）。
+ *
+ * @param {object} options.serviceRegistry service-registry 实例（main.mjs 注入）
+ * @param {object} [options.logger]
+ * @param {number} [options.ttlMs=60000]
  */
 export function createVoicePersonaProvider({
-  baseUrl,
-  token,
-  timeoutMs,
+  serviceRegistry = null,
   logger = () => {},
-  ttlMs = 60_000,
+  ttlMs = DEFAULT_TTL_MS,
 } = {}) {
-  const client = createRolecardClient({ baseUrl, token, timeoutMs, logger });
-  let cache = null; // { keywords: string[], fetchedAt }
+  let cache = null; // { keywords: string[]|null, fetchedAt }——keywords:null 表示负缓存
   return async function fetchVoicePersona() {
     if (cache && Date.now() - cache.fetchedAt < ttlMs) return cache.keywords;
+
+    // 按工具路由发现 rolecard 服务：未登记即短路（宁缺毋假）
+    const serviceId = serviceRegistry?.registeredTools?.()
+      ?.find((tool) => tool.name === 'chat_role_list')?.serviceId ?? null;
+    if (!serviceId) {
+      cache = { keywords: null, fetchedAt: Date.now() };
+      return null;
+    }
+
+    const sessionKey = 'gateway:voice-persona';
     try {
-      const roles = await client.request('/api/roles', { method: 'GET' });
-      const current = String(roles?.current ?? '').trim();
-      if (!current) { cache = { keywords: [], fetchedAt: Date.now() }; return null; }
+      const listed = await serviceRegistry.callServiceTool(serviceId, { tool: 'chat_role_list', sessionKey });
+      const current = normalizeCurrent(listed?.data?.current);
+      if (!current) { cache = { keywords: null, fetchedAt: Date.now() }; return null; }
       let aliases = [];
       try {
-        const detail = await client.request('/api/role/get', { method: 'GET', query: { name: current } });
-        aliases = parseRolecardAliases(detail?.content);
+        const detail = await serviceRegistry.callServiceTool(serviceId, {
+          tool: 'chat_role_detail', args: { name: current }, sessionKey,
+        });
+        aliases = parseRolecardAliases(detail?.data?.content);
       } catch { /* 卡详情拉不到只退化用卡名，不影响注入 */ }
       const keywords = [current, ...aliases].filter(Boolean);
-      cache = { keywords, fetchedAt: Date.now() };
-      logger(`voice persona resolved: ${JSON.stringify(keywords)}`);
+      cache = { keywords: keywords.length ? keywords : null, fetchedAt: Date.now() };
+      if (keywords.length) logger(`voice persona resolved: ${JSON.stringify(keywords)}`);
       return keywords.length ? keywords : null;
     } catch (error) {
-      client.noteFailure(error);
+      // 传输/契约失败（E_NETWORK/E_DISABLED/E_SCHEMA）：负缓存一个 TTL 周期，
+      // 节流日志每周期一条，不刷屏。
+      cache = { keywords: null, fetchedAt: Date.now() };
+      logger(`voice persona 拉取失败（${ttlMs / 1000}s 后重试）：${error?.message ?? error}`);
       return null;
     }
   };
