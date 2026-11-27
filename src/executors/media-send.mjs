@@ -72,14 +72,17 @@ export function createMediaSendExecutor({
    * 本地绝对路径或 URL），这里只按形态分流，不再有多级回退。
    */
   function convertSend(asset, platform) {
-    if (platform !== 'qq') return { unsupported: true, reason: `platform "${platform}" has no media converter yet` };
     const kind = String(asset?.kind ?? 'image');
     const cred = String(asset?.ref ?? '');
     const isUrl = /^https?:\/\//.test(cred);
     if (kind === 'image') {
-      if (isUrl) return { action: 'send_image', args: { url: cred } };
-      if (cred) return { action: 'send_image', args: { fileRef: cred } };
-      return { unsupported: true, reason: 'image asset has no sourcePath/url to send from' };
+      // qq/wx 共用 send_image 转换（2026-11-28 wx 接入）：url → send_image{url}、
+      // 本地绝对路径 → send_image{fileRef}（桥侧白名单校验 mediaFileRoots）。
+      if (platform === 'qq' || platform === 'wx') {
+        if (isUrl) return { action: 'send_image', args: { url: cred } };
+        if (cred) return { action: 'send_image', args: { fileRef: cred } };
+        return { unsupported: true, reason: 'image asset has no sourcePath/url to send from' };
+      }
     }
     if (kind === 'voice') {
       // 同机绝对路径直达（bridge trustedRoots 白名单内零拷贝）；URL 型语音无通道。

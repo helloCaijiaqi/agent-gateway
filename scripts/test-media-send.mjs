@@ -120,6 +120,38 @@ test('media-send: chat_voice_send 发 voice 资产 → send_voice；错 kind 显
   assert.equal(mismatch.code, 'E_UNSUPPORTED');
 });
 
+test('media-send: wx 平台 chat_image_send 路由 send_image（convertSend wx 分支）', async () => {
+  // 2026-11-28 wx 图片接入：与 qq 共用 image 转换（url→url、本地→fileRef），
+  // fileRef 白名单校验在桥侧（mediaFileRoots）——gateway 只按形态分流。
+  const deliveries = [];
+  const serviceCalls = [];
+  const executor = createMediaSendExecutor({
+    adapters: [
+      { adapter: { id: 'svc-qq', platform: 'qq' }, manifest: { actions: [{ type: 'send_image' }] } },
+      { adapter: { id: 'svc-wx', platform: 'wx' }, manifest: { actions: [{ type: 'send_image' }] } },
+    ],
+    deliver: async ({ action, ctx }) => {
+      deliveries.push({ action, args: { ...ctx.payload } });
+      return { ok: true };
+    },
+    resolveMemoryService: () => 'svc-memory',
+    callServiceTool: async (serviceId, request) => {
+      serviceCalls.push({ serviceId, ...request });
+      const next = toolResultsWx.shift() ?? { ok: true, data: {} };
+      return { v: 1, callId: 'svctool-x', ...next };
+    },
+    logger: () => {},
+  });
+  const toolResultsWx = [
+    { ok: true, data: { found: true, media: { mediaId: MEDIA_ID, kind: 'image', ref: REF, status: 'ready' } } },
+    { ok: true, data: { marked: true } },
+  ];
+  const r = await executor.call({ action: 'chat_image_send', ctx: { sessionKey: 'wx:svc-wx:private:wxid_x', turnId: 't', turnToken: 'tok', payload: { mediaId: MEDIA_ID } } });
+  assert.equal(r.ok, true, `wx 发图应成功: ${JSON.stringify(r).slice(0, 160)}`);
+  assert.equal(r.receipt.sent, 'send_image');
+  assert.equal(deliveries.at(-1).args.fileRef, REF, 'wx 本地路径 ref 走 fileRef 通道');
+});
+
 test('media-send: chat_voice_send 凭据=source_path 派生（分段命名合成产物走同机绝对路径直达）', async () => {
   const deliveries = [];
   const { executor } = makeExecutor({
