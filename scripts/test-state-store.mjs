@@ -142,6 +142,50 @@ test('mailbox: reset 删除会话镜像且幂等（适配器重置/清空工作�
   assert.equal(reopened.snapshot('qq:private:9').exists, true);
 });
 
+// ---------------------------------------------------------------- bootstrap 初始提示词
+
+test('mailbox: 初始提示词预写/首轮注入标记/reset 保留预写（qq initial-prompts 同语义）', () => {
+  const mailbox = createMailbox({ file: null });
+  const key = 'wx:main:private:owner';
+  mailbox.recordInbound({ sessionKey: key, seq: 1 });
+
+  // 预写 → 快照可见、未注入
+  let r = mailbox.update({ action: 'set_initial_prompt', sessionKey: key, initialPrompt: '回答要简短', source: 'console' });
+  assert.equal(r.ok, true);
+  let snap = mailbox.snapshot(key);
+  assert.equal(snap.initialPrompt, '回答要简短');
+  assert.equal(snap.initialPromptInjectedAt, 0);
+
+  // 注入标记（prompt 送达 DSH 后由 turn-runner 落）
+  r = mailbox.update({ action: 'mark_initial_prompt_injected', sessionKey: key, source: 'system' });
+  assert.equal(r.ok, true);
+  snap = mailbox.snapshot(key);
+  assert.ok(snap.initialPromptInjectedAt > 0, '注入标记已落');
+
+  // reset 清会话状态但保留预写（重建会话首轮再次注入一次），标记归零
+  mailbox.reset({ sessionKey: key });
+  snap = mailbox.snapshot(key);
+  assert.equal(snap.exists, true, '预写保留时会话状态被重建');
+  assert.equal(snap.initialPrompt, '回答要简短');
+  assert.equal(snap.initialPromptInjectedAt, 0);
+
+  // 空 = 清除预写
+  mailbox.update({ action: 'set_initial_prompt', sessionKey: key, initialPrompt: '', source: 'console' });
+  assert.equal(mailbox.snapshot(key).initialPrompt, '');
+});
+
+test('contracts: set_initial_prompt / mark_initial_prompt_injected 线缆契约', () => {
+  assert.equal(parseStateUpdate({ v: 1, action: 'set_initial_prompt', sessionKey: 'k', initialPrompt: 'hi', source: 'console' }).initialPrompt, 'hi');
+  // 空 = 清除，合法
+  assert.equal(parseStateUpdate({ v: 1, action: 'set_initial_prompt', sessionKey: 'k', initialPrompt: '', source: 'console' }).initialPrompt, '');
+  // 超长拒收（qq initialPromptMaxChars=2000 同口径）
+  assert.throws(() => parseStateUpdate({ v: 1, action: 'set_initial_prompt', sessionKey: 'k', initialPrompt: 'x'.repeat(2001), source: 'console' }), /stateUpdate invalid/);
+  // 注入标记只需 sessionKey
+  assert.equal(parseStateUpdate({ v: 1, action: 'mark_initial_prompt_injected', sessionKey: 'k', source: 'system' }).action, 'mark_initial_prompt_injected');
+  // 未知 action 仍拒绝
+  assert.throws(() => parseStateUpdate({ v: 1, action: 'initial_prompt_injected', sessionKey: 'k' }), /stateUpdate invalid/);
+});
+
 // ---------------------------------------------------------------- 契约 schema
 
 test('contracts: stateUpdate 按 action 校验必填字段', () => {

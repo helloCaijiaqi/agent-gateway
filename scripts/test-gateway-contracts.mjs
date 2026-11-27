@@ -77,16 +77,23 @@ test('inbound: 未知字段与坏类型被拒绝（strict）', () => {
 });
 
 test('inbound: window 窗口快照（wx 统一窗口模式）合法通过，超限被拒', () => {
-  // 合法：≤10 条、字段齐全（秒级 ts）
-  const win = Array.from({ length: 10 }, (_, i) => ({
-    senderName: `用户${i}`, text: `历史消息 ${i}`, ts: NOW - 10 + i,
+  // 合法：桥侧实际上限内（windowSize clamp ≤100、windowMaxChars clamp ≤8000）。
+  // 契约上限必须 ≥ 桥侧 clamp 上限：低于会把整条上行 E_SCHEMA 拒收，而桥对 E_SCHEMA
+  // 按毒丸接受丢失不重投——曾因 200/10 旧上限导致 wx 12 条×2000 字窗口全量丢消息。
+  const win = Array.from({ length: 100 }, (_, i) => ({
+    senderName: `用户${i}`, text: `历史消息 ${i}`.repeat(1), ts: NOW - 100 + i,
   }));
   const ok = parseInbound(baseEnvelope({ platform: 'wx', window: win }));
-  assert.equal(ok.window.length, 10);
+  assert.equal(ok.window.length, 100);
   assert.equal(ok.window[0].senderName, '用户0');
+  // 回归：12 条 × 2000 字（wx 对齐 qq 后的默认窗口）必须通过
+  const aligned = Array.from({ length: 12 }, (_, i) => ({
+    senderName: `用户${i}`, text: 'x'.repeat(2000), ts: NOW - 12 + i,
+  }));
+  assert.equal(parseInbound(baseEnvelope({ platform: 'wx', window: aligned })).window.length, 12);
   // 缺省（旧版 bridge）：不拒收
   assert.equal(parseInbound(baseEnvelope()).window, undefined);
-  // 超限：11 条被拒
+  // 超限：101 条被拒
   assert.throws(() => parseInbound(baseEnvelope({
     platform: 'wx', window: [...win, { senderName: 'x', text: 'y', ts: NOW }],
   })), ContractError);
@@ -95,7 +102,7 @@ test('inbound: window 窗口快照（wx 统一窗口模式）合法通过，超�
     platform: 'wx', window: [{ senderName: 'a', text: 'b' }],
   })), ContractError);
   assert.throws(() => parseInbound(baseEnvelope({
-    platform: 'wx', window: [{ senderName: 'a', text: 'c'.repeat(201), ts: NOW }],
+    platform: 'wx', window: [{ senderName: 'a', text: 'c'.repeat(8001), ts: NOW }],
   })), ContractError);
 });
 

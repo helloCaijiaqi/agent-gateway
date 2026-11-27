@@ -200,6 +200,7 @@ export function createTurnRunner({
     // 工具统计：文本不再自动投递，/v1/turns 里的 tools 是「模型到底发没发」的唯一证据。
     let toolStats = null;
     let promptTextOverride = null;
+    let bootstrapBlock = ''; // 会话初始提示词附加块（mailbox 预写且未注入过时非空）
     let assembledInfo = null; // try 块外也要读（turns.put 记录 context 信息），故声明在外层
     let droppedByPipeline = false;
     // 提到 try 外：catch 里要用它清理等待者（sessionId 在 try 内声明会取不到）。
@@ -244,6 +245,15 @@ export function createTurnRunner({
           isFirstTurnOfSession,
           now: started,
         });
+        // bootstrap 初始提示词（2026-11-28 对齐 qq）：mailbox 有预写且未注入过 →
+        // 一次性附加进 prompt 尾部；注入标记在 prompt 送达后落（promptedSessions.add
+        // 同点），drop/发送失败不标记，下轮仍注入。recordInbound（上方）已 ensure 状态。
+        if (mailbox) {
+          const snap = mailbox.snapshot(sessionKey);
+          if (snap?.exists && snap.initialPrompt && !snap.initialPromptInjectedAt) {
+            bootstrapBlock = `\n\n【会话初始提示词（操作者预写，仅此一次注入，请遵循）】\n${snap.initialPrompt}`;
+          }
+        }
         assembledInfo = {
           engine: 'pipeline',
           verdict: forwarded.verdict ?? 'pass',
@@ -277,8 +287,8 @@ export function createTurnRunner({
 
         // P3 转正：拼装只有管线一条路（pipeline off 时 promptTextOverride 恒空 =
         // 透传）。合成事件没有 prompt.text（适配器只送 wake + 快照）→ 网关合成。
-        const promptText = promptTextOverride ?? envelope.prompt?.text
-        ?? (envelope.kind === 'event' ? syntheticEventPrompt(envelope) : fallbackPrompt(record));
+        const promptText = (promptTextOverride ?? envelope.prompt?.text
+        ?? (envelope.kind === 'event' ? syntheticEventPrompt(envelope) : fallbackPrompt(record))) + bootstrapBlock;
       const response = await dsh.prompt({ sessionId, text: promptText });
       logger(`turn ${turnId} prompt sent (${promptText.length} chars) -> 等待事件流`);
       if (!response.result?.ok) {
@@ -288,6 +298,10 @@ export function createTurnRunner({
       // prompt 已送达 DSH：once 注入（若有）从此进入会话历史，本会话不再是首轮。
       // drop/发送失败不标记——内容没进历史，下一 turn 仍按首轮判定。
       promptedSessions.add(sessionKey);
+      // bootstrap 初始提示词随本轮进入会话历史：落注入标记（GATEWAY_STATE=on 时）。
+      if (bootstrapBlock && mailbox) {
+        try { mailbox.update({ action: 'mark_initial_prompt_injected', sessionKey, source: 'system' }); } catch { /* 标记失败不阻断回合 */ }
+      }
       const ended = await awaited;
       if (ended.status === 'timeout') {
         // 超时不等于 DSH 已停：必须显式取消，否则上一 turn 继续跑，下一 job 与它并发。

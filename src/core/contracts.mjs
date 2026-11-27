@@ -208,11 +208,13 @@ export const inboundSchema = z.strictObject({
   // 会话窗口快照（wx 统一窗口模式）：上行消息附带同会话最近 N 条上下文（含未触发
   // 上行的群消息/连发消息），供 prompt 注入「会话最近上下文」块。optional 保证
   // 新旧 bridge↔gateway 任意组合不拒收（strictObject 契约，先升级网关再升级桥接）。
+  // 上限与桥侧 clamp 对齐（windowMaxChars≤8000、windowSize≤100）——低于桥侧实际上限
+  // 会把整条上行 E_SCHEMA 拒收（桥按毒丸接受丢失），曾因 200/10 上限导致 wx 全量丢消息。
   window: z.array(z.strictObject({
     senderName: z.string().max(64),
-    text: z.string().max(200),
+    text: z.string().max(8000),
     ts: z.number().int().nonnegative(),
-  })).max(10).optional(),
+  })).max(100).optional(),
   // 兼容草案；网关以 HTTP 头为准（见文件头第 2 条）。
   auth: authSchema.optional(),
 });
@@ -498,7 +500,12 @@ export const registrationLedgerEventSchema = z.strictObject({
 // 水位、未读游标、唤醒配置、agentToken。P4 是镜像期：适配器本地 social-v2.json
 // 继续写（回滚 = 关 GATEWAY_STATE），网关这份用于控制台只读查询与后续接管。
 // 消息**内容**不在这里——原文走语义记忆服务单写（P2），未读消息体留在适配器。
-export const STATE_UPDATE_ACTIONS = Object.freeze(['inbound', 'mark_read', 'set_wake_config', 'agent_token', 'reset']);
+export const STATE_UPDATE_ACTIONS = Object.freeze([
+  'inbound', 'mark_read', 'set_wake_config', 'agent_token', 'reset',
+  // bootstrap 初始提示词（2026-11-28 对齐 qq initial-prompts.json 语义）：
+  // 适配器控制台按会话预写，网关在会话首轮 turn 注入一次（prompt 送达才标记）。
+  'set_initial_prompt', 'mark_initial_prompt_injected',
+]);
 
 // 唤醒配置是 loose 的：字段由适配器演进（P5 微信会加平台专属触发器），
 // 网关只挡「已知字段的类型错了」。未知字段原样保留，控制台展示时可见。
@@ -536,6 +543,9 @@ export const stateUpdateSchema = z.strictObject({
   confirmedBy: z.enum(['default', 'mark_read', 'set_wake_config', 'console']).optional(),
   // agent_token：会话令牌（适配器生成与轮换，网关只持久化）
   agentToken: idText(128).optional(),
+  // set_initial_prompt：操作者预写的会话初始提示词（qq initialPromptMaxChars=2000 同口径；
+  // 空 = 清除）
+  initialPrompt: z.string().max(2000).optional(),
   source: z.enum(['model', 'console', 'adapter', 'system']).default('adapter'),
   reason: z.string().max(200).optional(),
 });
@@ -559,6 +569,13 @@ export function validateStateUpdatePayload(update) {
     case 'reset':
       // 控制台重置/会话退役：适配器清空本地会话后同步删掉网关这份孤儿状态。
       // 不要求额外字段——sessionKey 已在 schema 里必填。
+      return null;
+    case 'set_initial_prompt':
+      // 空 = 清除预写；非空 = 预写/覆盖。注入标记走 mark_initial_prompt_injected。
+      return null;
+    case 'mark_initial_prompt_injected':
+      // 会话首轮 prompt 送达 DSH 后由网关自标（source=system）；重置后状态清除，
+      // 下次预写再次生效。不要求额外字段。
       return null;
     default:
       return `unknown state update action: ${String(update?.action)}`;

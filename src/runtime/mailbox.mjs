@@ -101,6 +101,10 @@ export function createMailbox({
         preSleepWaitSatisfiedAt: 0,
         preSleepWaitObservedAt: 0,
         preSleepWaitAccumMs: 0,
+        // bootstrap 初始提示词（2026-11-28 对齐 qq initial-prompts）：操作者按会话
+        // 预写，网关在首轮 turn 注入一次；prompt 送达 DSH 才标记 injectedAt。
+        initialPrompt: '',
+        initialPromptInjectedAt: 0,
         updatedAt: now(),
       };
       store.put(sessionKey, state);
@@ -191,14 +195,49 @@ export function createMailbox({
     },
 
     /**
+     * bootstrap 初始提示词：预写/覆盖/清除（initialPrompt 为空 = 清除）。
+     * 语义同 qq initial-prompts.json：reset 不清除预写（见 reset()），会话
+     * 重建后的首轮会再次注入一次。
+     */
+    setInitialPrompt({ sessionKey, initialPrompt = '' }) {
+      const state = ensure(sessionKey);
+      state.initialPrompt = String(initialPrompt ?? '');
+      state.updatedAt = now();
+      store.put(sessionKey, state);
+      return { ok: true, data: { sessionKey, initialPrompt: state.initialPrompt, injected: state.initialPromptInjectedAt > 0 } };
+    },
+
+    /** 首轮注入标记：prompt 送达 DSH 才调用（drop/失败不标记，下轮仍算首轮）。 */
+    markInitialPromptInjected({ sessionKey }) {
+      const state = ensure(sessionKey);
+      state.initialPromptInjectedAt = now();
+      state.updatedAt = now();
+      store.put(sessionKey, state);
+      return { ok: true, data: { sessionKey, injectedAt: state.initialPromptInjectedAt } };
+    },
+
+    /**
      * 删除一个会话的全部镜像状态（控制台重置 / 会话退役）。
      *
      * 必须有这条路：适配器清空本地会话后，网关若留着旧水位与旧 agentToken，
      * 控制台的 state 端点会把**已重建的新会话**覆盖成「未读 7 条」的假象，
      * 后续接管也会拿到已作废的令牌。返回 data.removed 让适配器日志可核对。
+     * 例外：initialPrompt 保留（qq 同语义——reset 后会话重建，预写提示词在
+     * 新会话首轮再次注入一次）。
      */
     reset({ sessionKey }) {
+      const previous = store.get(sessionKey);
+      const keepPrompt = String(previous?.initialPrompt ?? '');
       const removed = store.delete(sessionKey);
+      // 预写提示词跨重置保留（qq 同语义）：重建状态并把预写写回（注入标记归零，
+      // 新会话首轮再次注入一次）。
+      if (removed && keepPrompt) {
+        const state = ensure(sessionKey);
+        state.initialPrompt = keepPrompt;
+        state.initialPromptInjectedAt = 0;
+        state.updatedAt = now();
+        store.put(sessionKey, state);
+      }
       return { ok: true, data: { sessionKey, removed } };
     },
 
@@ -224,6 +263,8 @@ export function createMailbox({
         preSleepWaitSatisfiedAt: state.preSleepWaitSatisfiedAt,
         preSleepWaitObservedAt: state.preSleepWaitObservedAt,
         preSleepWaitAccumMs: state.preSleepWaitAccumMs,
+        initialPrompt: state.initialPrompt,
+        initialPromptInjectedAt: state.initialPromptInjectedAt,
         updatedAt: state.updatedAt,
       };
     },
@@ -244,6 +285,8 @@ export function createMailbox({
           confirmedAt: snap.wakeConfig?.confirmedAt ?? 0,
           lastInboundAt: snap.lastInboundAt,
           lastAiReplyAt: snap.lastAiReplyAt,
+          initialPrompt: snap.initialPrompt ?? '',
+          initialPromptInjectedAt: snap.initialPromptInjectedAt ?? 0,
           updatedAt: snap.updatedAt,
         };
       });
@@ -268,6 +311,10 @@ export function createMailbox({
           return this.setAgentToken({ sessionKey: parsed.sessionKey, agentToken: parsed.agentToken });
         case 'reset':
           return this.reset({ sessionKey: parsed.sessionKey });
+        case 'set_initial_prompt':
+          return this.setInitialPrompt({ sessionKey: parsed.sessionKey, initialPrompt: parsed.initialPrompt ?? '' });
+        case 'mark_initial_prompt_injected':
+          return this.markInitialPromptInjected({ sessionKey: parsed.sessionKey });
         default:
           return { ok: false, error: { code: 'E_UNSUPPORTED', message: `unknown action: ${parsed.action}` } };
       }
