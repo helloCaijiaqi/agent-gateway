@@ -416,10 +416,11 @@ test('覆盖完整性：孤儿条目 / 孤儿模块都拒绝装配（决策 12 �
   );
 });
 
-test('P4 落地：wx 注册表非空且与 wechat-bridge 清单一致（六动作 1:1）', () => {
+test('P4 落地：wx 注册表非空且与 wechat-bridge 清单一致（七动作 1:1）', () => {
   // 2026-11-27 P4：wx 能力面落地（send_text/reply/send_message），空占位退役。
-  // 2026-11-28 读取工具对齐 qq（get_recent/get_unread）+ 图片发送接入媒体管道
-  // （send_image，chat_image_send 经 media-send convertSend wx 分支路由）。
+  // 2026-11-28 读取工具对齐 qq（get_recent/get_unread）+ 图片/语音发送接入媒体
+  // 管道（send_image/send_voice，chat_image_send/chat_voice_send 经 media-send
+  // convertSend wx 分支路由）。
   // 「空注册表显式拒绝」的不变量仍由 common/executor 装配时孤儿检测保底——
   // 此处断言注册表与清单的 1:1 对应关系。
   const wxAdapter = { id: 'wx-main', platform: 'wx', secret: SECRET, callbackBase: 'http://127.0.0.1:9' };
@@ -430,11 +431,12 @@ test('P4 落地：wx 注册表非空且与 wechat-bridge 清单一致（六动�
     { type: 'get_recent', summary: 'x', kind: 'read' },
     { type: 'get_unread', summary: 'x', kind: 'read' },
     { type: 'send_image', summary: 'x', kind: 'write' },
+    { type: 'send_voice', summary: 'x', kind: 'write' },
   ] };
   const executor = createAdapterToolsExecutor({ adapters: [{ adapter: wxAdapter, manifest: wxManifest }], logger: () => {} });
   assert.ok(executor, 'wx 平台装配应成功（P4 前此处 throw no capability registry）');
   const types = WX_CAPABILITIES.map((c) => c.type).sort();
-  assert.deepEqual(types, ['get_recent', 'get_unread', 'reply', 'send_image', 'send_message', 'send_text']);
+  assert.deepEqual(types, ['get_recent', 'get_unread', 'reply', 'send_image', 'send_message', 'send_text', 'send_voice']);
 });
 
 // ── 清单拉取 ────────────────────────────────────────────────────────────────

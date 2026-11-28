@@ -18,9 +18,10 @@ import sendMessage from './send-message.mjs';
 import getRecent from './get-recent.mjs';
 import getUnread from './get-unread.mjs';
 import sendImage from './send-image.mjs';
+import sendVoice from './send-voice.mjs';
 
 export const CAPABILITIES = Object.freeze([
-  sendText, reply, sendMessage, getRecent, getUnread, sendImage,
+  sendText, reply, sendMessage, getRecent, getUnread, sendImage, sendVoice,
 ]);
 
 /** 便捷工厂：wx 能力注册表绑定到通用装配机器（测试与直调用）。 */

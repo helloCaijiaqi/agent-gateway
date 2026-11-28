@@ -152,6 +152,29 @@ test('media-send: wx 平台 chat_image_send 路由 send_image（convertSend wx �
   assert.equal(deliveries.at(-1).args.fileRef, REF, 'wx 本地路径 ref 走 fileRef 通道');
 });
 
+test('media-send: wx 平台 chat_voice_send 路由 send_voice（convertSend 平台无关 voice 分支）', async () => {
+  // 2026-11-28 wx 语音接入：voice 分支平台无关（本地绝对路径→send_voice{voice}），
+  // 注入走桥→驱动「长按发语音按钮 + VB-Cable」；fileRef 白名单在桥侧。
+  const deliveries = [];
+  const executor = createMediaSendExecutor({
+    adapters: [
+      { adapter: { id: 'svc-wx', platform: 'wx' }, manifest: { actions: [{ type: 'send_voice' }] } },
+    ],
+    deliver: async ({ action, ctx }) => {
+      deliveries.push({ action, args: { ...ctx.payload } });
+      return { ok: true };
+    },
+    resolveMemoryService: () => 'svc-memory',
+    callServiceTool: async () => ({ v: 1, callId: 'svctool-x', ok: true, data: { found: true, media: { mediaId: MEDIA_ID, kind: 'voice', desc: '语音', ref: 'c:/memory-mcp/state/data/media/qq/audio/ma_0123456789ab.out.wav', status: 'ready' } } }),
+    logger: () => {},
+  });
+  const r = await executor.call({ action: 'chat_voice_send', ctx: { sessionKey: 'wx:svc-wx:private:wxid_x', turnId: 't', turnToken: 'tok', payload: { mediaId: MEDIA_ID } } });
+  assert.equal(r.ok, true, `wx 发语音应成功: ${JSON.stringify(r).slice(0, 160)}`);
+  assert.equal(r.receipt.sent, 'send_voice');
+  assert.equal(deliveries.at(-1).action, 'send_voice');
+  assert.equal(deliveries.at(-1).args.voice, 'c:/memory-mcp/state/data/media/qq/audio/ma_0123456789ab.out.wav');
+});
+
 test('media-send: chat_voice_send 凭据=source_path 派生（分段命名合成产物走同机绝对路径直达）', async () => {
   const deliveries = [];
   const { executor } = makeExecutor({
