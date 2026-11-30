@@ -168,6 +168,31 @@ export function createPipeline({
     return pending;
   }
 
+  // ── 静态预设段缓存（2026-11-29 媒体管道 v4）─────────────────────────────
+  // static:true 的 section（如 memory 媒体行为规范）内容永不变，不该跟 epoch
+  // 重发（记忆 save bump epoch → 动态块全量重发时静态段陪葬，每轮白占 prompt）。
+  // 按 (sessionKey, subjectId, name) 会话级 once：首轮注入后跨 epoch 永久跳过。
+  // 与 identityCache 同款 LRU 有界；淘汰/重启后重发一次幂等无害（at-least-once
+  // 接收 = 重复注入同一段静态文案，语义无差）。
+  const staticCache = new Map();
+  function staticPending(sessionKey, subjectId, sections) {
+    const key = `${sessionKey}\u0000${subjectId}`;
+    const sent = staticCache.get(key) ?? new Set();
+    const pending = [];
+    for (const block of sections) {
+      if (block?.static !== true || typeof block?.name !== 'string') continue;
+      if (sent.has(block.name)) continue;
+      sent.add(block.name);
+      pending.push(block);
+    }
+    staticCache.delete(key);
+    staticCache.set(key, sent);
+    while (staticCache.size > IDENTITY_CACHE_MAX) {
+      staticCache.delete(staticCache.keys().next().value);
+    }
+    return pending;
+  }
+
   /** 装配期校验（main.mjs 启动时调用）：把 pipelines.json 的编排错误挡在启动阶段。
    *  P5：回路编排同口径校验（步骤三级解析 + 拒内置步骤——protocol 已在 registry
    *  层拒，这里兜底其余内置名）。 */  function validate(consumerIds = []) {
@@ -400,13 +425,21 @@ export function createPipeline({
       // 去重——同 epoch 已注入过的 block 不重发，实现「会话首轮注入一次」。
       // 缓存 LRU 淘汰 / 网关重启后重发是幂等无害的（at-least-once 接收 +
       // 去重 = exactly-once 注入；多注入一次也不丢数据）。
+      // 静态预设段（static:true）单独走 staticPending 会话级 once——先从动态
+      // 列表剔除再进 epoch 去重（epoch 重置不能让静态段重发），pending 静态段
+      // 再并回注入列表（三平台 preset 拼接：平台 preset 管平台规范，memory
+      // 预设段经此通道随首轮注入，媒体管道 v4）。
+      const allSections = Array.isArray(parsed.sections) ? parsed.sections : [];
+      const dynSections = allSections.filter((s) => s?.static !== true);
+      const staBlocks = staticPending(sessionKey, senderId, allSections);
       const epochBlocks = Number.isSafeInteger(parsed.epoch)
-        ? identitySendBlocks(sessionKey, senderId, parsed.epoch, parsed.sections ?? [])
+        ? identitySendBlocks(sessionKey, senderId, parsed.epoch, dynSections)
         : null;
+      const injectList = [...staBlocks, ...(epochBlocks ?? dynSections)];
       if (resolved.rule?.shape.join) {
         // 供料型 + 编排规则（P4.x）：decorator 产出（sections 文本）视为 extra，
         // 引擎接管拼接——sections 不再单独收集。
-        const extra = (epochBlocks ?? parsed.sections ?? [])
+        const extra = injectList
           .map((section) => section.text).filter(Boolean).join(JOIN_SEPARATOR);
         try {
           current = applyJoin(resolved.rule, current, extra);
@@ -417,14 +450,13 @@ export function createPipeline({
           degraded = true;
         }
       } else {
-        const injectable = epochBlocks ?? parsed.sections ?? [];
-        summary.outcome = injectable.some((section) => typeof section?.text === 'string' && section.text.length > 0)
+        summary.outcome = injectList.some((section) => typeof section?.text === 'string' && section.text.length > 0)
           ? 'injected' : 'pass';
       }
       // join 规则接管时 sections 已并入 extra（经 applyJoin 进消息本体），
       // 不再重复收集——否则同一内容注入两遍。
       if (!resolved.rule?.shape.join) {
-        for (const section of epochBlocks ?? parsed.sections ?? []) {
+        for (const section of injectList) {
           collected.push({
             name: section.name,
             text: section.text,

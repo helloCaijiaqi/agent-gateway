@@ -58,8 +58,8 @@ export function createSessionSave({
   /** 单条文本截断阈值（独立于总量触顶阈值；缺省随 maxChars）。 */
   maxMessageChars,
   /** 实时媒体登记旁路（媒体管道 v2）：(sessionKey, manifestItems) => Promise。
-   *  main.mjs 注入：经 serviceRegistry 调 memory 的 chat_media_record。失败静默——
-   *  save 时 ensureAssets 兜底重试，绝不阻塞入站流转。 */
+   *  main.mjs 注入：经 serviceRegistry 调 memory 的 chat_media_record。调用方
+   *  catch 记日志（不静默），save 时 ensureAssets 兜底重试，绝不阻塞入站流转。 */
   mediaRecorder = null,
   logger = () => {},
   now = Date.now,
@@ -455,12 +455,16 @@ export function createSessionSave({
           });
         }
         // 实时媒体登记旁路（fire-and-forget）：整个信封清单一次 record（记忆层
-        // 按 id 幂等补元数据 + 三源落盘），失败静默——save 时 ensureAssets 兜底。
+        // 按 id 幂等补元数据 + 三源落盘），失败记日志不阻塞——save 时 ensureAssets 兜底。
         if (manifest.length && typeof mediaRecorder === 'function') {
           try {
             const rec = mediaRecorder(sessionKey, manifest);
-            if (rec && typeof rec.catch === 'function') rec.catch(() => {});
-          } catch {}
+            if (rec && typeof rec.catch === 'function') {
+              rec.catch((error) => logger(`media record 失败（旁路）：${error?.message ?? error}`));
+            }
+          } catch (error) {
+            logger(`media record 异常（旁路）：${error?.message ?? error}`);
+          }
         }
         return;
       }
@@ -478,6 +482,24 @@ export function createSessionSave({
         createdAt: Number.isFinite(message.createdAt) ? message.createdAt : envelope?.receivedAt,
         media: message.media,
       });
+      // 实时媒体登记旁路（2026-11-29 wx 语音解析修复）：普通 message 信封此前
+      // 不走 record（只有 wake 合成信封 459 行有）——wx 桥接发的是 message 信封，
+      // 媒体登记只能等 1h idle save 兜底，ASR 转写永远滞后一小时。对齐 wake
+      // 分支：fire-and-forget，失败记日志（不静默）绝不阻塞入站流转。
+      // media 项按 MEDIA_ID_RE 过滤（对齐 wake 分支 manifestById 口径）：旧格式
+      // /无 id 项不进 record，坏项不能污染登记调用。
+      const msgManifest = (Array.isArray(message?.media) ? message.media : [])
+        .filter((m) => m?.id && typeof m.id === 'string' && MEDIA_ID_RE.test(m.id));
+      if (msgManifest.length && typeof mediaRecorder === 'function') {
+        try {
+          const rec = mediaRecorder(sessionKey, msgManifest);
+          if (rec && typeof rec.catch === 'function') {
+            rec.catch((error) => logger(`media record 失败（旁路）：${error?.message ?? error}`));
+          }
+        } catch (error) {
+          logger(`media record 异常（旁路）：${error?.message ?? error}`);
+        }
+      }
     },
     /** 出站观察：tool-host 发送成功点（真正发出去的文本才算）。
      *  msgId 必须由调用方给（合成 id out:<turnId>:<callId>），缺失则跳过。

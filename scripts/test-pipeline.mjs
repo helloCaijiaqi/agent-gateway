@@ -288,6 +288,39 @@ test('pipeline: decorator 纯注入（改写职责归 filter）——sections �
   assert.equal(out.text, `original\n\n${protocolTokenLine('t')}\n\nPERSONA\n\nMEMORY`);
 });
 
+test('pipeline: decorator 静态预设段（static:true）会话级 once——跨 epoch 不重发', async () => {
+  const registry = fakeServiceRegistry({
+    services: { dec: { id: 'dec', kind: 'resource', role: 'decorator' } },
+    pipelines: { 'qq-main': ['dec', 'persona'] },
+  });
+  // 服务端每次全量返回（静态段 + 动态段），epoch 每轮 +1（模拟记忆 save 推进纪元）
+  let epoch = 1;
+  registry.callServiceTool = async (id) => {
+    if (id === 'dec') {
+      epoch += 1;
+      return {
+        ok: true,
+        data: { sections: [
+          { name: '媒体规范', text: 'STATIC', static: true, priority: 40 },
+          { name: 'mem', text: 'MEMORY', priority: 50 },
+        ], epoch },
+      };
+    }
+    return { ok: true, data: {} };
+  };
+  const pipeline = createPipeline({ registry, builtinSteps: BUILTINS, budgetChars: 6000 });
+  const r1 = await pipeline.runForward({ consumerId: 'qq-main', sessionKey: 's1', turnToken: 't', text: 'm1' });
+  assert.ok(r1.text.includes('STATIC'), '首轮注入静态预设段');
+  assert.ok(r1.text.includes('MEMORY'), '首轮注入动态记忆段');
+  // epoch 变化（记忆 save）：动态段重发，静态段不陪葬（媒体管道 v4）
+  const r2 = await pipeline.runForward({ consumerId: 'qq-main', sessionKey: 's1', turnToken: 't', text: 'm2' });
+  assert.ok(!r2.text.includes('STATIC'), '第二轮静态段不重发（跨 epoch once）');
+  assert.ok(r2.text.includes('MEMORY'), 'epoch 变化动态段照常重发');
+  // 会话隔离：新会话重新注入
+  const r3 = await pipeline.runForward({ consumerId: 'qq-main', sessionKey: 's2', turnToken: 't', text: 'm3' });
+  assert.ok(r3.text.includes('STATIC'), '新会话重新注入静态段');
+});
+
 test('pipeline: filter 改写与 drop 短路——text 替换消息本体；空串 = drop（reason 透传，后续步骤不执行）', async () => {
   const calls = [];
   const registry = fakeServiceRegistry({

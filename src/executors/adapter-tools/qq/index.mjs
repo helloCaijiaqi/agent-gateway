@@ -29,6 +29,7 @@ import getForwardMsg from './get-forward-msg.mjs';
 import getActiveMembers from './get-active-members.mjs';
 import getGroupMembers from './get-group-members.mjs';
 import listGroups from './list-groups.mjs';
+import listFriends from './list-friends.mjs';
 import getHistory from './get-history.mjs';
 import sendImage from './send-image.mjs';
 import sendVoice from './send-voice.mjs';
@@ -40,7 +41,8 @@ export const CAPABILITIES = Object.freeze([
   sendText, reply, markRead, sendMessage, sendBurst, sendGroupMessage, sendPrivateMessage,
   poke, wait, setWake, socialState, getPrompt, getUnread, getRecent, getMyRecent,
   getMessageDetail, getForwardMsg, getActiveMembers, getGroupMembers,
-  listGroups, getHistory, sendVoice, listVoices,
+  listGroups, listFriends, // 跨会话目标解析（2026-11-29：群名/昵称 → key）
+  getHistory, sendVoice, listVoices,
   sendImage,
   // sticker 8 件套与 get_message_images 已随多媒体迁移退役（chat_media_send +
   // chat_qq_send_image + memory-mcp 媒体资产层），清单与桩模块同步物理删除——

@@ -66,6 +66,9 @@ export const ACTION_TYPES = Object.freeze([
   'get_message_detail', 'get_forward_msg',
   'get_active_members', 'get_group_members', 'list_groups', 'get_history',
   'list_voices',
+  // 跨会话目标解析（2026-11-29）：list_friends（qq 好友）/ list_contacts（wx 联系
+  // 人+群检索）——把昵称/群名解析成发送 key，供 send_message/send_text 跨会话投递
+  'list_friends', 'list_contacts',
   'memory_append', 'memory_query', 'memory_remove', 'memory_clear',
   // 多媒体记忆层发送适配（2026-11-24）：chat_media_send 转换后的 qq 图片发送
   'send_image',
@@ -318,6 +321,10 @@ const decoratorSectionSchema = z.strictObject({
   text: z.string().max(20000),
   // 与 context section 词典同义：预算超限时整段丢弃最低优先级。
   priority: z.number().int().optional(),
+  // 静态预设段（2026-11-29 媒体管道 v4）：内容永不变的预设文案（如 memory
+  // 媒体行为规范）——网关按 (sessionKey, senderId, name) 会话级 once 注入，
+  // 跨 epoch 不重发（记忆 save bump epoch 会全量重发动态块，静态段不该陪葬）。
+  static: z.boolean().optional(),
 });
 
 export const decoratorResultSchema = z.strictObject({

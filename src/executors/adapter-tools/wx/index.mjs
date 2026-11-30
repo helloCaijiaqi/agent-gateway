@@ -17,11 +17,19 @@ import reply from './reply.mjs';
 import sendMessage from './send-message.mjs';
 import getRecent from './get-recent.mjs';
 import getUnread from './get-unread.mjs';
+import getGroupMembers from './get-group-members.mjs';
+import listContacts from './list-contacts.mjs';
+import socialState from './social-state.mjs';
 import sendImage from './send-image.mjs';
 import sendVoice from './send-voice.mjs';
+import wait from './wait.mjs';
+import setWake from './set-wake.mjs';
 
 export const CAPABILITIES = Object.freeze([
   sendText, reply, sendMessage, getRecent, getUnread, sendImage, sendVoice,
+  wait, setWake, // 唤醒控制（socialV2 同构，2026-11-29；本体在 wechat-bridge chat/wake.js）
+  getGroupMembers, socialState, // 读取扩展（2026-11-29 对齐 qq：群成员视野 + 醒睡状态查询）
+  listContacts, // 跨会话目标解析（2026-11-29：昵称/群名 → convId/key）
 ]);
 
 /** 便捷工厂：wx 能力注册表绑定到通用装配机器（测试与直调用）。 */

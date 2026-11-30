@@ -9,9 +9,14 @@
  */
 import { randomUUID } from 'node:crypto';
 import { signAdapterRequest, signActionFrame } from './crypto.mjs';
-import { resolveTarget } from './session.mjs';
+import { resolveTarget, parseSessionKey, KEY_SHAPE } from './session.mjs';
 import { resolveTimeoutMs } from './catalog.mjs';
 import { createHttpClient } from '../../../shared/http-client.mjs';
+
+/** 跨会话/列表类动作：适配器侧需要知道「发起会话」做 owner 权限校验
+ * （2026-11-29 跨会话传话仅限 ownerQQ——桥接校验发起者身份，payload.fromKey
+ * 是发起会话 key `kind:conversationId`）。 */
+const OWNER_GATED_ACTIONS = new Set(['list_groups', 'list_friends', 'list_contacts']);
 
 /**
  * 组装动作信封（HTTP 与 WS 两条投递路径的唯一构造点）。
@@ -26,9 +31,15 @@ export async function prepareAction({ adapter, action, entry, ctx, timeoutMs, re
   // 会话定位：payload.key（`group:456`，跨会话操作用）优先，否则从 sessionKey 派生。
   const target = resolveTarget({ platform, sessionKey: ctx.sessionKey, payload: ctx.payload });
   if (!target) {
+    // 失败文案带原始 key + 自纠错指引（2026-11-30）：模型反复拿显示名硬拼
+    // key（"group:机器人测试"），必须明确「key 是会话 id 不是显示名，先调 list」。
+    const rawKey = typeof ctx.payload?.key === 'string' ? ctx.payload.key.trim() : '';
+    const shape = KEY_SHAPE[platform];
     return {
       ok: false, degraded: true, code: 'E_UNSUPPORTED',
-      message: `cannot derive a ${platform} conversation from session "${ctx.sessionKey}"`,
+      message: `invalid key ${rawKey ? `"${rawKey}"` : '(missing)'} for ${platform}: `
+        + `key 必须是会话 id（${shape?.example ?? '"kind:id"，如 "group:123" / "private:456"'}），不是群名/昵称等显示名`
+        + `——先用本平台 list 工具（chat_${platform}_list_*）解析目标，原样使用返回的会话 id`,
     };
   }
   const actionId = ctx.actionId ?? randomUUID();
@@ -40,6 +51,16 @@ export async function prepareAction({ adapter, action, entry, ctx, timeoutMs, re
   // 注意：本钩子只覆盖默认透传路径；平台宿主自带的 capability.handle 出站
   // 行为不受回路编排约束（它们不走本函数）。
   let payload = { ...(ctx.payload ?? {}) };
+  // 发起会话透传（owner 闸）：跨会话 key 或列表类动作时，把发起会话附进
+  // payload（桥接校验发起者是否 owner——用户语义：跨会话传话是 ownerQQ 最高
+  // 权限工具）。会话内普通发送不带 fromKey。
+  const explicitKey = typeof payload.key === 'string' && payload.key.trim();
+  const origin = parseSessionKey(ctx.sessionKey);
+  const isCrossSession = explicitKey && origin
+    && `${origin.kind}:${origin.conversationId}` !== explicitKey.trim();
+  if ((isCrossSession || OWNER_GATED_ACTIONS.has(action)) && origin) {
+    payload = { ...payload, fromKey: `${origin.kind}:${origin.conversationId}` };
+  }
   if (returnPipeline && typeof payload.text === 'string' && payload.text.length > 0) {
     try {
       const chain = await returnPipeline({

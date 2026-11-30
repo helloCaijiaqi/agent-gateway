@@ -69,7 +69,15 @@ rem 把选中解释器放 PATH 最前，子进程（mcp-bus 等）继承同一�
 for %%I in ("%NODE_EXE%") do set "PATH=%%~dpI;%PATH%"
 
 :loop
-"%NODE_EXE%" src\main.mjs
+rem 2026-11-29：stdout/stderr 落盘（追加）——tool-host/补扫/装配日志此前只在窗口
+rem 里，排障无痕迹（wx 发送链 unknown tool 事故教训）。
+rem 简易轮转：超过 10MB 归档为 .1（保留一代），防止崩溃风暴下无界增长。
+if not exist "state" mkdir "state"
+for %%F in ("state\gateway-stdout.log") do if %%~zF GTR 10485760 (
+    if exist "state\gateway-stdout.log.1" del "state\gateway-stdout.log.1" >nul 2>&1
+    ren "state\gateway-stdout.log" "gateway-stdout.log.1" >nul 2>&1
+)
+"%NODE_EXE%" src\main.mjs >> "state\gateway-stdout.log" 2>&1
 set code=%errorlevel%
 echo [%date% %time%] gateway exited (code %code%), restarting in 5 seconds...
 timeout /t 5 /nobreak >nul

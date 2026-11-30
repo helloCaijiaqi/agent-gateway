@@ -252,7 +252,8 @@ export async function main() {
       };
       // 实时媒体登记旁路（媒体管道 v2）：收到含占位符的消息时立即把指导清单
       // 推给 memory 的 chat_media_record（id 幂等 + 三源落盘），让当轮检索可用。
-      // 失败静默——save 时 ensureAssets 兜底重试。未装配 memory 服务时 no-op。
+      // 失败不吞：调用方（memory-ingest 两分支）catch 记日志——save 时
+      // ensureAssets 兜底重试。未装配 memory 服务时 no-op。
       const mediaRecorderRoute = () => resolveMemoryRoute();
       const recordMediaManifest = async (sessionKey, media) => {
         const route = mediaRecorderRoute();
