@@ -56,6 +56,10 @@ function platformPresetSummary(services) {
   return out;
 }
 
+// syncIdentityAfterSwitch 已退役（2026-12-04 rolecard 并入 memory）：切卡后的
+// 身份特征同步（img/ 图集 enroll + voiceRole 落库）由 memory 侧 chat_role_switch
+// handler 内部直调 identity.enrollFromFolder 完成，不再经 gateway 双跳代发。
+
 export function createGatewayServer({
   config, logger = () => {}, now = Date.now, runtime = null, services = null,
   // P4 编排 UI：管线引擎（步骤名三级解析校验用；null = 管线 off，编排只存不校）。
@@ -1555,6 +1559,10 @@ export function createGatewayServer({
                 return;
               }
               const retired = runtime.rolecardAdmin.retireAllSessions();
+              // 身份特征同步已内化（2026-12-04 rolecard 并入 memory）：chat_role_switch
+              // handler 在 memory 侧内部直调 identity.enrollFromFolder（img/ 图集
+              // enroll + voiceRole 落库，qq/wx 双平台，失败熔断不阻塞切卡）——原
+              // gateway 代发链（拉 detail → chat_identity_enroll 双跳 HMAC）退役。
               logger(`console: rolecard applied: ${switchedData.current} (sessions retired: ${retired})`);
               sendJson(res, 200, { ok: true, current: switchedData.current, retiredSessions: retired, preview: null });
             } catch (error) {

@@ -53,6 +53,8 @@ export function createSessionSave({
   /** 缓冲目录（config.memorySave.bufferDir，通常 <stateDir>/session-buffer）。 */
   bufferDir,
   idleMs = 3_600_000,
+  /** 缓冲窗口硬上限（2026-12-05 时滞修复锚点 A）：攒满即强制 save，见 config.mjs。 */
+  maxWindowMs = 6 * 3_600_000,
   maxMessages = 200,
   maxChars = 20_000,
   /** 单条文本截断阈值（独立于总量触顶阈值；缺省随 maxChars）。 */
@@ -67,6 +69,7 @@ export function createSessionSave({
   if (typeof deliver !== 'function') throw new Error('createSessionSave 需要 deliver（注入 save 函数）');
   if (!bufferDir || typeof bufferDir !== 'string') throw new Error('createSessionSave 需要 bufferDir');
   if (!Number.isSafeInteger(idleMs) || idleMs < 200) throw new Error('idleMs must be an integer >= 200');
+  if (!Number.isSafeInteger(maxWindowMs) || maxWindowMs < 1000) throw new Error('maxWindowMs must be an integer >= 1000');
   if (!Number.isSafeInteger(maxMessages) || maxMessages < 1) throw new Error('maxMessages must be an integer >= 1');
   if (!Number.isSafeInteger(maxChars) || maxChars < 100) throw new Error('maxChars must be an integer >= 100');
   const perMessageCap = maxMessageChars ?? maxChars;
@@ -86,6 +89,8 @@ export function createSessionSave({
         messages: [],
         bytes: 0,
         timer: null,
+        // 缓冲首条消息时间（窗口硬上限计时起点）：save 成功后重置为剩余最早一条。
+        since: null,
         saving: false,
         attempts: 0,
         nextRetryAt: 0,
@@ -132,11 +137,16 @@ export function createSessionSave({
 
   function scheduleIdleTimer(entry, sessionKey) {
     if (entry.timer) clearTimeout(entry.timer);
+    // 空闲定时器每条新消息都会重排——低频会话（每天聊几句的私聊）可能多日攒不满
+    // 空闲窗口，事实在缓冲里躺 N 天不提炼（实测 11 天时滞）。硬上限兜底：缓冲
+    // 首条消息已等满 maxWindowMs 时，本次重排只等到上限时刻即强制 save。
+    const hardDeadline = entry.since != null ? entry.since + maxWindowMs : Infinity;
+    const delay = Math.max(200, Math.min(idleMs, hardDeadline - now()));
     entry.timer = setTimeout(() => {
       entry.timer = null;
-      // 空闲到期 = 会话收尾：整段 save（partial 缺省 false）。
+      // 空闲到期（或窗口上限到期）= 会话收尾：整段 save（partial 缺省 false）。
       void saveSession(sessionKey, { partial: false });
-    }, idleMs);
+    }, delay);
     entry.timer.unref?.();
   }
 
@@ -220,6 +230,7 @@ export function createSessionSave({
     };
     entry.messages.push(record);
     entry.bytes += record.text.length;
+    entry.since ??= record.createdAt ?? now();
     if (!stopped) appendRecord(entry, sessionKey, record);
     if (!entry.saving) scheduleIdleTimer(entry, sessionKey);
 
@@ -252,7 +263,13 @@ export function createSessionSave({
       const remaining = entry.messages.filter((item) => !savedIds.has(item.msgId));
       entry.messages = remaining;
       entry.bytes = remaining.reduce((sum, item) => sum + String(item.text ?? '').length, 0);
+      // 窗口计时起点重置为剩余最早一条（缓冲清空 = 下一个窗口从新消息起算）。
+      entry.since = remaining.length > 0 ? (remaining[0].createdAt ?? now()) : null;
       rewriteBuffer(entry, sessionKey);
+      // saving 在途期间到达的新消息没有空闲定时器（observe 见 saving 不排；
+      // 触顶分支先清定时器再撞防重入）——成功后按剩余缓冲补排，否则尾部消息
+      // 会滞留到下一条消息或重启才被提炼（async 轮询把 saving 窗口放大到分钟级）。
+      if (remaining.length > 0 && !entry.timer) scheduleIdleTimer(entry, sessionKey);
     } catch (error) {
       failed += 1;
       entry.attempts += 1;
@@ -261,6 +278,13 @@ export function createSessionSave({
       // 缓冲保留（内存 + 磁盘原样）；兜底重试在 retryDue 定时器里。
     } finally {
       entry.saving = false;
+      // 链式补 save（2026-12-05）：saving 排他期内触顶会静默放弃立即 save（observe
+      // 触顶分支撞防重入 return），满缓冲会退化到 1h 空闲/6h 上限才落地——完成后
+      // 若仍超阈值立即补一次 partial save。只补一层：本次补 save 期间新消息再触满，
+      // 由 observe 触顶正常走完整链路；失败分支不补（退避节奏归 retryDue）。
+      if (entry.messages.length >= maxMessages || entry.bytes >= maxChars) {
+        void saveSession(sessionKey, { partial: true });
+      }
     }
   }
 

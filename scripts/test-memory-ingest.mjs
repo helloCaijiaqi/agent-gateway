@@ -209,3 +209,28 @@ test('ingest: wake synthetic envelope - placeholder skipped, snapshot messages r
     ss.stop();
   }
 });
+
+
+test('ingest: 窗口硬上限——低频会话攒满 maxWindowMs 强制 save（时滞修复锚点 A）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-window-'));
+  const delivered = [];
+  const ss = createSessionSave({
+    deliver: async (payload) => delivered.push(payload),
+    bufferDir: dir,
+    idleMs: 5_000, maxWindowMs: 1200, maxMessages: 500, maxChars: 100_000,
+  });
+  try {
+    ss.start();
+    ss.observeInbound(INBOUND('w:1', '我喜欢吃牛肉面'));
+    await new Promise((r) => setTimeout(r, 120));
+    ss.observeInbound(INBOUND('w:2', '今天好累'));
+    // 新消息不断重排 5s 空闲定时器（模拟每天聊几句的低频私聊），但缓冲首条已
+    // 超过 maxWindowMs=400ms 硬上限 → 不再等 5s 空闲，400ms 内强制落地一次。
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(delivered.length, 1, "硬上限触发 save（不依赖空闲 5s）");
+    assert.equal(delivered[0].messages.length, 2, "整段缓冲落地");
+    assert.equal(delivered[0].partial, false);
+  } finally {
+    ss.stop();
+  }
+});

@@ -165,7 +165,6 @@ export async function main() {
       { createMediaSendExecutor },
       { createAdapterToolsExecutor, fetchAdapterManifest },
       { createAdapterManifestRetry },
-      { createVoicePersonaProvider },
       { createSessionSave }] = await Promise.all([
       import('./runtime/dsh-client.mjs'),
       import('./runtime/session-registry.mjs'),
@@ -179,7 +178,6 @@ export async function main() {
       import('./executors/media-send.mjs'),
       import('./executors/adapter-tools/index.mjs'),
       import('./runtime/adapter-tools-retry.mjs'), // 适配器清单补扫（启动顺序竞态自愈）
-      import('./executors/rolecard-renderer.mjs'), // createVoicePersonaProvider：TTS 角色身份链路
       import('./runtime/memory-ingest.mjs'), // createSessionSave：会话缓冲管理器
     ]);
     const dsh = new DshClient({ ...config.dsh, logger });
@@ -265,32 +263,70 @@ export async function main() {
         });
       };
       sessionSave = createSessionSave({
+        // 异步作业模式（2026-12-05 async-save-jobs）：save 内嵌 LLM 提炼（10~30s），
+        // 同步 tool.call 撞 8s 超时死循环（日志实证 255 次失败）——改为「提交 jobId →
+        // 定时轮询终态」：提交 <1s 返回；done 带回 result（deliver 正常 resolve →
+        // memory-ingest 按 savedIds 清缓冲）；failed/unknown/轮询超时 → 抛错进既有
+        // 退避（缓冲保留，重提交幂等：同窗口产物同 summary hash）。
         deliver: async (payload) => {
           const route = resolveMemoryRoute();
           if (!route?.id || !route?.saveTool) {
             throw new Error('memory service unavailable（未找到 memoryService 声明的登记服务或 saveTool）');
           }
-          await serviceRegistry.callServiceTool(route.id, {
-            tool: route.saveTool,
-            args: {
-              sessionKey: payload.sessionKey,
-              messages: payload.messages,
-              partial: payload.partial === true,
-            },
+          const call = (tool, args) => serviceRegistry.callServiceTool(route.id, {
+            tool,
+            args,
             sessionKey: payload.sessionKey,
           });
+          const submitted = await call(route.saveTool, {
+            sessionKey: payload.sessionKey,
+            messages: payload.messages,
+            partial: payload.partial === true,
+            async: true,
+          });
+          // callServiceTool 返回 { callId, ok, data? }：业务体在 data 里。
+          const jobId = submitted?.data?.jobId ?? submitted?.jobId;
+          if (submitted?.ok === false || !jobId) {
+            throw new Error(`save 作业提交被拒绝（${submitted?.ok === false ? `业务失败：${submitted?.error ?? 'ok:false'}` : '未返回 jobId'}）：${JSON.stringify(submitted).slice(0, 200)}`);
+          }
+          const dl = Date.now() + config.memorySave.savePollCapMs;
+          while (Date.now() < dl) {
+            await new Promise((r) => setTimeout(r, config.memorySave.savePollMs));
+            let data;
+            try {
+              const status = await call('chat_job_status', { jobId });
+              data = status?.data ?? status;
+            } catch (error) {
+              // 单次轮询调用失败不立即放弃：下一次轮询再试（memory 服务瞬态）。
+              logger(`session-save poll error (${jobId}): ${error?.message ?? error}`);
+              continue;
+            }
+            const state = data?.state;
+            if (status?.ok === false && state == null && data?.unknown == null) {
+              // 业务拒绝且无任何作业状态可读（ok:false 被吞掉 data）——立即进退避，
+              // 否则会按 queued/running 空转到轮询上限才触发重试。
+              throw new Error(`save 作业状态查询被拒绝（${jobId}）：${data?.error ?? JSON.stringify(status).slice(0, 160)}`);
+            }
+            if (state === 'done') return data?.result ?? { ok: true, async: true };
+            if (state === 'failed' || data?.unknown === true) {
+              throw new Error(`save 作业失败（${jobId}）：${data?.error ?? '作业不存在/重启丢失，重提交自愈'}`);
+            }
+            // queued/running：继续轮询。
+          }
+          throw new Error(`save 作业轮询超时（${jobId}，>${Math.round(config.memorySave.savePollCapMs / 1000)}s）`);
         },
         mediaRecorder: recordMediaManifest,
         bufferDir: config.memorySave.bufferDir,
         idleMs: config.memorySave.idleMs,
         maxMessages: config.memorySave.maxMessages,
         maxChars: config.memorySave.maxChars,
+        maxWindowMs: config.memorySave.maxWindowMs,
         logger,
       });
       sessionSave.start();
       const target = 'auto(memoryService 声明)';
-      logger(`session-save ready: service=${target} bufferDir=${config.memorySave.bufferDir} `
-        + `idleMs=${config.memorySave.idleMs} maxMessages=${config.memorySave.maxMessages} maxChars=${config.memorySave.maxChars}`);
+      logger(`session-save ready: service=${target} bufferDir=${config.memorySave.bufferDir} async-jobs=poll(${config.memorySave.savePollMs}ms/cap ${config.memorySave.savePollCapMs}ms) `
+        + `idleMs=${config.memorySave.idleMs} maxWindowMs=${config.memorySave.maxWindowMs} maxMessages=${config.memorySave.maxMessages} maxChars=${config.memorySave.maxChars}`);
     }
     // 出站动作只有一条路径：模型 → adapter-tools → 适配器 /v1/actions。
     // （platform-actions 已删除：它唯一的用途是回合文本自动投递。）
@@ -432,10 +468,9 @@ export async function main() {
       toolHost = createToolHost({
         executorRegistry,
         serviceTools,
-        // TTS 角色身份链路（2026-11-26；2026-11-27 解耦）：rolecard-mcp 当前卡名+
-        // aliases 经服务登记唯一信封（callServiceTool）拉取，注入 personaKeywords——
-        // 角色身份不写死配置。null = 不注入（rolecard 未登记/不可用时静默跳过）。
-        voicePersonaProvider: createVoicePersonaProvider({ serviceRegistry, logger }),
+        // voicePersonaProvider 已退役（2026-12-04 rolecard 并入 memory）：TTS 音色
+        // 身份由 memory 侧 chat_voice_synthesize 归并链承担（显式 role → 身份层
+        // voiceRole → 当前角色卡名 → personaKeywords 匹配），网关不再跨服务拉卡。
         memoryIngest: sessionSave,
         logger,
         maxCallsPerTurn: config.tools.maxCallsPerTurn,
@@ -639,7 +674,16 @@ export async function main() {
   const shutdown = (signal) => {
     logger(`received ${signal}, shutting down`);
     serviceRegistry?.stop(); // 登记热加载轮询（unref 过，防御性显式清理）
-    gateway.close().then(() => process.exit(0), () => process.exit(1));
+    // 关停护栏：flushAll 里的 save 作业轮询最长可拖 savePollCapMs（上限 1h）——
+    // 15s 强制退出，关停路径不吃异步轮询的等待时长。
+    const guard = setTimeout(() => {
+      logger('shutting down timed out (15s), force exit');
+      process.exit(1);
+    }, 15_000);
+    gateway.close().then(
+      () => { clearTimeout(guard); process.exit(0); },
+      (error) => { clearTimeout(guard); logger(`shutdown error: ${error?.message ?? error}`); process.exit(1); },
+    );
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));

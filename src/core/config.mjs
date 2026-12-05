@@ -412,12 +412,30 @@ export function loadConfig({ env = process.env, stateDir } = {}) {
     bufferDir: path.join(dir, 'session-buffer'),
     // 空闲超时（会话收尾 save）与触顶分段阈值。
     idleMs: Number(env.GATEWAY_MEMORY_SAVE_IDLE_MS ?? 3_600_000),
+    // 窗口硬上限（2026-12-05 时滞修复锚点 A）：空闲定时器被新消息不断重排时，低频
+    // 会话（每天聊几句的私聊）可能多日不 save——缓冲攒满 maxWindowMs 强制落地一次，
+    // 消灭「事实在 raw 里躺 N 天、摘要层始终为空」的提炼时滞。
+    maxWindowMs: Number(env.GATEWAY_MEMORY_SAVE_MAX_WINDOW_MS ?? 6 * 3_600_000),
+    // 异步作业轮询（2026-12-05 async-save-jobs）：save 走「提交 jobId→轮询终态」作业
+    // 模式——内嵌 LLM 提炼（10~30s）不再撞 tool.call 8s 超时（日志实证 255 次失败）。
+    // pollMs=轮询间隔；pollCapMs=轮询总上限（超时抛错进退避，重提交幂等）。
+    savePollMs: Number(env.GATEWAY_MEMORY_SAVE_POLL_MS ?? 5_000),
+    savePollCapMs: Number(env.GATEWAY_MEMORY_SAVE_POLL_CAP_MS ?? 5 * 60_000),
     maxMessages: Number(env.GATEWAY_MEMORY_SAVE_MAX_MESSAGES ?? 200),
     maxChars: Number(env.GATEWAY_MEMORY_SAVE_MAX_CHARS ?? 20_000),
     retired: retiredMemoryEnv,
   };
   if (!Number.isSafeInteger(memorySave.idleMs) || memorySave.idleMs < 1000 || memorySave.idleMs > 86_400_000) {
     throw new Error(`GATEWAY_MEMORY_SAVE_IDLE_MS must be an integer in [1000, 86400000], got "${env.GATEWAY_MEMORY_SAVE_IDLE_MS}"`);
+  }
+  if (!Number.isSafeInteger(memorySave.maxWindowMs) || memorySave.maxWindowMs < 1000 || memorySave.maxWindowMs > 7 * 86_400_000) {
+    throw new Error(`GATEWAY_MEMORY_SAVE_MAX_WINDOW_MS must be an integer in [1000, 604800000], got "${env.GATEWAY_MEMORY_SAVE_MAX_WINDOW_MS}"`);
+  }
+  if (!Number.isSafeInteger(memorySave.savePollMs) || memorySave.savePollMs < 500 || memorySave.savePollMs > 60_000) {
+    throw new Error(`GATEWAY_MEMORY_SAVE_POLL_MS must be an integer in [500, 60000], got "${env.GATEWAY_MEMORY_SAVE_POLL_MS}"`);
+  }
+  if (!Number.isSafeInteger(memorySave.savePollCapMs) || memorySave.savePollCapMs < memorySave.savePollMs || memorySave.savePollCapMs > 3_600_000) {
+    throw new Error(`GATEWAY_MEMORY_SAVE_POLL_CAP_MS must be an integer in [pollMs, 3600000], got "${env.GATEWAY_MEMORY_SAVE_POLL_CAP_MS}"`);
   }
   if (!Number.isSafeInteger(memorySave.maxMessages) || memorySave.maxMessages < 1 || memorySave.maxMessages > 5000) {
     throw new Error(`GATEWAY_MEMORY_SAVE_MAX_MESSAGES must be an integer in [1, 5000], got "${env.GATEWAY_MEMORY_SAVE_MAX_MESSAGES}"`);
