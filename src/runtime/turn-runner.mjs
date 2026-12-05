@@ -308,6 +308,7 @@ export function createTurnRunner({
         // 可靠证据；潜水节流发生在桥侧，到不了 turn 层。
         let attempt = 0;
         let emptyFinal = false;
+        let stallFinal = false;
         let ended;
         while (true) {
         // 顺序敏感：先注册等待者（见文件头第 1 条）。
@@ -330,7 +331,33 @@ export function createTurnRunner({
       if (bootstrapBlock && mailbox) {
         try { mailbox.update({ action: 'mark_initial_prompt_injected', sessionKey, source: 'system' }); } catch { /* 标记失败不阻断回合 */ }
       }
+      // stall 探活（2026-12-05）：等待事件流超过 turnStallProbeMs 无终态时，主动探
+      // 会话活性（session/projections，最轻的既有端点）——失活则 dropWaiters 让
+      // ended 立即返回、走下方重建重试，而不是干等 turnTimeoutMs（实测事故：三个
+      // turn 挂 25+ 分钟）。探活 RPC 失败=网络问题，不能证明会话死，保守不动；
+      // 唯 not-found 明确判死。会话存活（含 lastEventAt 有活动的推理中）一律不误伤。
+      let stallDead = false;
+      const stallMs = Number(config.chat.turnStallProbeMs) || 0;
+      const stallTimer = stallMs > 0 ? setTimeout(() => {
+        void (async () => {
+          try {
+            const probe = await dsh.callUnary('session/projections', { sessionId }, AbortSignal.timeout(5000));
+            if (probe?.result?.ok === false) stallDead = true;
+          } catch (error) {
+            if (!/not[- ]?found/i.test(String(error?.code ?? '') + String(error?.message ?? ''))) return;
+            stallDead = true;
+          }
+          if (!stallDead) {
+            logger(`turn ${turnId} stall 探活（${Math.round(stallMs / 1000)}s 无终态）：会话 ${sessionId} 存活，继续等待`);
+            return;
+          }
+          logger(`turn ${turnId} stall 探活判定会话失活 ${sessionId} → 丢弃等待者转入重建`);
+          gateway.dropWaiters(sessionId);
+        })();
+      }, stallMs) : null;
+      if (stallTimer?.unref) stallTimer.unref();
       ended = await awaited;
+      if (stallTimer) clearTimeout(stallTimer);
       if (ended.status === 'timeout') {
         // 超时不等于 DSH 已停：必须显式取消，否则上一 turn 继续跑，下一 job 与它并发。
         await cancelTimedOutTurn({ dsh, sessionId, turnId, logger });
@@ -338,16 +365,38 @@ export function createTurnRunner({
       if (toolHost) toolStats = toolHost.releaseTurn(turnId);
       const emptyResponse = ended.status === 'completed' && !ended.text
         && (ended.usage == null) && (toolStats?.calls ?? 0) === 0;
-      if (!emptyResponse) break;
-      if (attempt >= 1) {
+      // waiter 被 drop 的两种来源（见 dropWaiters/dropAllWaiters 注释）：
+      //   · stallDead=true —— 探活判死：会话确已失活，retire 后重建；
+      //   · stallDead=false —— mux 重连 dropAllWaiters：会话状态未知，不 retire，
+      //     直接 getOrCreate（幂等复用；DSH 重启时 applyModel not-found 自动重建）。
+      const droppedWaiter = ended.dropped === true;
+      if (!emptyResponse && !droppedWaiter) break;
+      // 上限分型（2026-12-05）：空响应保持「重试一次后放弃」的原语义（attempt>=1）；
+      // stall/drop 重建是新故障形态（DSH 侧不可用），放宽到 2 次仍不收敛才标错。
+      if (emptyResponse && attempt >= 1) {
         emptyFinal = true;
         logger(`turn ${turnId} 空响应重试后仍空（sessionKey=${sessionKey}），标 E_EMPTY_RESPONSE`);
         break;
       }
+      if (!emptyResponse && attempt >= 2) {
+        stallFinal = true;
+        logger(`turn ${turnId} 重建重试后 waiter 仍被丢弃（sessionKey=${sessionKey}，stallDead=${stallDead}），标 E_DSH_STALLED`);
+        break;
+      }
       attempt += 1;
-      metrics?.inc('gateway_turn_empty_total', {});
-      logger(`turn ${turnId} 空响应（无文本+usage=null+零工具调用）→ 退役会话 ${sessionId} 重建重试`);
-      await registry.retire(sessionKey, `empty-response:${sessionId}`);
+      if (emptyResponse) {
+        metrics?.inc('gateway_turn_empty_total', {});
+        logger(`turn ${turnId} 空响应（无文本+usage=null+零工具调用）→ 退役会话 ${sessionId} 重建重试`);
+        await registry.retire(sessionKey, `empty-response:${sessionId}`);
+      } else {
+        metrics?.inc('gateway_turn_stall_total', {});
+        if (stallDead) {
+          logger(`turn ${turnId} stall 探活判死 → 退役会话 ${sessionId} 重建重试`);
+          await registry.retire(sessionKey, `stall-probe:${sessionId}`);
+        } else {
+          logger(`turn ${turnId} waiter 被丢弃（mux 重连清理）→ getOrCreate 自愈（不 retire）`);
+        }
+      }
       // 重建映射并重挂凭据/等待者：getOrCreate 内部 follow 幂等（见其注释）。
       sessionId = await registry.getOrCreate(sessionKey);
       logger(`turn ${turnId} session recreated: ${sessionId}`);
@@ -356,7 +405,7 @@ export function createTurnRunner({
       turnResult = {
         v: 1,
         turnId,
-        status: emptyFinal ? 'error' : ended.status,
+        status: (emptyFinal || stallFinal) ? 'error' : ended.status,
         text: ended.text,
         // provider usage 原样落盘（桥接 token 账本从 /v1/usage 读，不再看 mux）。
         usage: ended.usage ?? null,
@@ -364,9 +413,12 @@ export function createTurnRunner({
           ...gateway.pendingFor(sessionId).map((entry) => entry.kind),
           ...(assembledInfo?.fallback ? ['context:fallback'] : []),
           ...(emptyFinal ? ['empty-response:retry-exhausted'] : []),
+          ...(stallFinal ? ['stall:retry-exhausted'] : []),
         ],
         // 非 completed 一律带 error：见 endedError 的注释（error:null 无法排查）。
-        ...(emptyFinal
+        ...(stallFinal
+          ? { error: { code: 'E_DSH_STALLED', message: '事件流停滞（stall 探活/重连清理），会话重建重试后 waiter 仍被丢弃' } }
+          : emptyFinal
           ? { error: { code: 'E_EMPTY_RESPONSE', message: '空响应（无文本/usage=null/零工具调用），会话退役重建重试后仍空' } }
           : ended.status === 'completed' ? {} : { error: endedError(ended) }),
       };

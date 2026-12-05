@@ -25,10 +25,33 @@ export function createDshGateway({ dsh, turnTimeoutMs = 300000, logger = () => {
   function laneOf(sessionId) {
     let lane = watching.get(sessionId);
     if (!lane) {
-      lane = { collector: createTurnCollector(), waiters: new Set() };
+      lane = { collector: createTurnCollector(), waiters: new Set(), lastEventAt: 0 };
       watching.set(sessionId, lane);
     }
     return lane;
+  }
+
+  function laneOf(sessionId) {
+    let lane = watching.get(sessionId);
+    if (!lane) {
+      lane = { collector: createTurnCollector(), waiters: new Set(), lastEventAt: 0 };
+      watching.set(sessionId, lane);
+    }
+    return lane;
+  }
+
+  /** 丢弃某会话全部等待者的实现（对象方法 dropWaiters 与 dropAllWaiters 共用）。 */
+  function dropWaitersOf(sessionId) {
+    const lane = watching.get(sessionId);
+    if (!lane) return 0;
+    let dropped = 0;
+    for (const waiter of [...lane.waiters]) {
+      clearTimeout(waiter.timer);
+      lane.waiters.delete(waiter);
+      waiter.resolve({ status: 'aborted', text: '', timedOut: true, dropped: true });
+      dropped += 1;
+    }
+    return dropped;
   }
 
   function rememberPending(entry) {
@@ -52,6 +75,9 @@ export function createDshGateway({ dsh, turnTimeoutMs = 300000, logger = () => {
       case 'session/event': {
         const lane = watching.get(payload.sessionId);
         if (!lane) break;
+        // 事件活动时间戳（2026-12-05 stall 防护）：任何事件帧都算「DSH 在跑」——
+        // 探活用它区分「会话活着但推理没到终态」与「完全静默」。
+        lane.lastEventAt = now();
         const ended = lane.collector.feed(payload.event);
         if (ended) {
           const status = ended.reason?.kind === 'error' ? 'error'
@@ -140,16 +166,7 @@ export function createDshGateway({ dsh, turnTimeoutMs = 300000, logger = () => {
      * @returns {number} 丢弃的等待者数量
      */
     dropWaiters(sessionId) {
-      const lane = watching.get(sessionId);
-      if (!lane) return 0;
-      let dropped = 0;
-      for (const waiter of [...lane.waiters]) {
-        clearTimeout(waiter.timer);
-        lane.waiters.delete(waiter);
-        waiter.resolve({ status: 'aborted', text: '', timedOut: true, dropped: true });
-        dropped += 1;
-      }
-      return dropped;
+      return dropWaitersOf(sessionId);
     },
 
     /** 按会话列出未决提问/审批（degraded 感知用；控制台走 listPending）。 */
@@ -184,5 +201,25 @@ export function createDshGateway({ dsh, turnTimeoutMs = 300000, logger = () => {
 
     pendingCount() { return pending.size; },
     watchingCount() { return watching.size; },
+
+    /**
+     * 会话最近一次事件帧时间（2026-12-05 stall 防护）。0 = 从未见事件——
+     * turn-runner 探活用它判断「prompt 发出后事件流完全静默」。
+     */
+    lastEventAt(sessionId) {
+      return watching.get(sessionId)?.lastEventAt ?? 0;
+    },
+
+    /**
+     * 丢弃全部会话的挂起等待者（2026-12-05 stall 防护）：mux 断线重连成功时由
+     * onReconnected 回调调用——DSH 可能已重启，旧等待继续挂着只能等 turnTimeoutMs。
+     * waiter resolve 为 dropped:true，turn-runner 据此快速转入 getOrCreate 自愈。
+     * @returns {number} 丢弃的等待者总数
+     */
+    dropAllWaiters() {
+      let dropped = 0;
+      for (const sessionId of [...watching.keys()]) dropped += dropWaitersOf(sessionId);
+      return dropped;
+    },
   };
 }

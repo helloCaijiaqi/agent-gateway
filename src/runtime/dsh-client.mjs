@@ -191,6 +191,9 @@ export class DshClient {
     timeoutMs = 30000,
     logger = () => {},
     authOverride,
+    /** mux 断线重连成功回调（2026-12-05 stall 防护）：DSH 重启后旧 sessionId 可能
+     * 全部失效，上层借此 drop 挂起 waiter 让 turn 快速转入 getOrCreate 自愈。 */
+    onReconnected,
   } = {}) {
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
     this.timeoutMs = timeoutMs;
@@ -199,6 +202,7 @@ export class DshClient {
     this.tokenExplicit = authToken !== '';
     this.allowRemote = allowRemote === true;
     this._secret = authOverride ? (authOverride.secret ?? null) : undefined; // undefined=未探测
+    this.onReconnected = typeof onReconnected === 'function' ? onReconnected : null;
     this.cookie = null;
     this.cookiePromise = null;
     this._cookieExpiresAt = 0;
@@ -538,6 +542,8 @@ export class DshClient {
         this.logger(`mux connected: ${this.baseUrl}（事件流就绪，follow ${this._desiredFollows.size} 个会话）`);
         // 重放全部期望 follow（跨重连保留）——少了这步，DSH 重启后所有会话静默失联。
         for (const sessionId of this._desiredFollows) openFollow(sessionId);
+        // 重连成功通知（2026-12-05 stall 防护）：回调异常不得影响连接流程。
+        try { this.onReconnected?.(); } catch { /* 上层回调自担 */ }
         const eventsStreamId = randomUUID();
         eventStreamId = eventsStreamId;
         try {

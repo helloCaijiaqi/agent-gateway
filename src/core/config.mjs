@@ -188,6 +188,12 @@ export function loadConfig({ env = process.env, stateDir } = {}) {
     turnTimeoutMs: intInRange('GATEWAY_TURN_TIMEOUT_MS', env.GATEWAY_TURN_TIMEOUT_MS, {
       min: 5000, max: 3_600_000, fallback: 300_000,
     }),
+    // turn 等待事件流的 stall 探活阈值（2026-12-05）：无事件超过该时长则主动探活
+    // 会话（session/projections），失活走 retire 重建重试而非干等 turnTimeoutMs
+    // （实测事故：三个 turn 挂 25+ 分钟，仅被动超时兜底）。
+    turnStallProbeMs: intInRange('GATEWAY_TURN_STALL_PROBE_MS', env.GATEWAY_TURN_STALL_PROBE_MS, {
+      min: 5000, max: 600_000, fallback: 60_000,
+    }),
   };
 
   // ── V2 P3 管线引擎（docs/design/GATEWAY_V2_REFACTOR.md §3/§4）──────────────

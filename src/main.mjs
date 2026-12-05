@@ -180,7 +180,14 @@ export async function main() {
       import('./runtime/adapter-tools-retry.mjs'), // 适配器清单补扫（启动顺序竞态自愈）
       import('./runtime/memory-ingest.mjs'), // createSessionSave：会话缓冲管理器
     ]);
-    const dsh = new DshClient({ ...config.dsh, logger });
+    const dsh = new DshClient({
+      ...config.dsh, logger,
+      // mux 重连清理（2026-12-05 stall 防护）：DSH 可能已重启，挂起 waiter 继续等
+      // 只能耗到 turnTimeoutMs——drop 后 turn-runner 据 dropped 快速转入 getOrCreate
+      // 自愈（会话还在则幂等复用，已失活则 applyModel not-found 重建）。
+      // dshGateway 在下方 L217 才创建：晚绑定解引用，回调触发时必然已初始化。
+      onReconnected: () => { dshGateway.dropAllWaiters(); },
+    });
     // preset 声明来自适配器登记文件（平台知识归适配器）：热注册后即时生效，
     // 网关这边不留任何「qq→某预设」的映射表。
     //
