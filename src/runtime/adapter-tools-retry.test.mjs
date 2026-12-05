@@ -152,3 +152,80 @@ await test('消费端动态出现：稍后注册的消费端在后续轮被补�
   assert.deepEqual(assembled, ['wx'], '消费端出现后被补拉装配');
   assert.equal(retry.pendingCount(), 0);
 });
+
+await test('「executor already registered」视为装配成功并退出（2026-12-05 死锁修复）', async () => {
+  const consumers = [{ id: 'qq', callbackBase: 'http://127.0.0.1:3100' }];
+  let attempts = 0;
+  const logs = [];
+  const retry = createAdapterManifestRetry({
+    consumers: () => consumers,
+    fetchManifest: async () => {
+      attempts += 1;
+      return { actions: [{ name: 'chat_qq_send_text' }] };
+    },
+    // 主装配已就绪，补扫 assemble 撞同名注册（旧代码路径的死锁场景）
+    assemble: () => { throw new Error('executor already registered: adapter-tools'); },
+    initialPending: ['qq'],
+    timeoutMs: 100,
+    intervalMs: 10,
+    throttleEvery: 5,
+    logger: (l) => logs.push(l),
+  });
+  retry.start();
+  await waitRounds(3);
+  assert.equal(retry.pendingCount(), 0, '已注册错误不留在 pending');
+  assert.ok(logs.some((l) => l.includes('已就绪')), '视为装配成功的日志');
+  const roundsBefore = attempts;
+  await waitRounds(3);
+  assert.equal(attempts, roundsBefore, '退出后不再扫描');
+});
+
+await test('达到 maxRounds 强制停止（适配器长期不可达不无限扫）', async () => {
+  const consumers = [{ id: 'qq', callbackBase: 'http://127.0.0.1:3100' }];
+  let attempts = 0;
+  const logs = [];
+  const retry = createAdapterManifestRetry({
+    consumers: () => consumers,
+    fetchManifest: async () => { attempts += 1; throw new Error('ECONNREFUSED'); },
+    assemble: () => {},
+    initialPending: ['qq'],
+    timeoutMs: 100,
+    intervalMs: 10,
+    throttleEvery: 5,
+    maxRounds: 4,
+    logger: (l) => logs.push(l),
+  });
+  retry.start();
+  await waitRounds(8);
+  assert.equal(attempts, 4, `扫满 maxRounds 轮即停（实际 ${attempts}）`);
+  assert.equal(retry.pendingCount(), 1, '未就绪的留在 pending');
+  assert.ok(logs.some((l) => l.includes('最大轮数')), '超限日志');
+});
+
+await test('in-flight 防并发：单轮耗时超过 interval 不重入', async () => {
+  const consumers = [{ id: 'qq', callbackBase: 'http://127.0.0.1:3100' }];
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  let attempts = 0;
+  const retry = createAdapterManifestRetry({
+    consumers: () => consumers,
+    fetchManifest: async () => {
+      attempts += 1;
+      concurrent += 1;
+      maxConcurrent = Math.max(maxConcurrent, concurrent);
+      await sleep(30); // 单轮 30ms > interval 10ms
+      concurrent -= 1;
+      throw new Error('slow');
+    },
+    assemble: () => {},
+    initialPending: ['qq'],
+    timeoutMs: 100,
+    intervalMs: 10,
+    throttleEvery: 5,
+    maxRounds: 20,
+    logger: () => {},
+  });
+  retry.start();
+  await sleep(120);
+  assert.equal(maxConcurrent, 1, '任意时刻至多一轮在跑');
+});

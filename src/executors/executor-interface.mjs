@@ -119,27 +119,44 @@ export function createExecutorRegistry() {
     /**
      * 同名替换（2026-12-05 补扫合并装配）：adapter-tools 补扫为「现有+新 adapter」
      * 重建出同名 executor 后整体替换。语义：
-     * - 同名存在 → 移除旧条目占用的 name/action/tool 映射，复用 add 的冲突校验
-     *   （action/tool 被**其他** executor 占用仍拒绝，绝不静默覆盖）后写入新条目；
+     * - 同名存在 → 校验通过后原子换入新条目：旧条目不再声明的 action/tool 映射
+     *   摘除，新的写入；action/tool 被**其他** executor 占用仍拒绝，绝不静默覆盖；
      * - 不存在 → 等同 add()。
-     * 读路径（actionForTool/listTools/call）全走三张 Map，替换后即刻生效，
-     * 单线程事件循环内原子完成，无半装配窗口。
+     * 先验后删（2026-12-05 加固）：冲突校验全部通过后才动三张 Map——校验失败时
+     * 旧条目原样保留，工具面不闪断（否则先删后验会让 adapter-tools 整体消失出
+     * registry，读路径空转到下一轮补装）。冲突判定排除 prev 自身占用（同源
+     * 允许、跨源拒绝，语义与 add 一致）。读路径（actionForTool/listTools/call）
+     * 全走三张 Map，替换后即刻生效，单线程事件循环内原子完成，无半装配窗口。
      */
     replace(executor) {
       const prev = byName.get(executor.name);
-      if (prev) {
-        const prevActions = new Set(prev.actions);
-        byName.delete(executor.name);
-        for (const action of prev.actions) {
-          if (byAction.get(action) === executor.name) byAction.delete(action);
-        }
-        for (const tool of prev.tools ?? []) {
-          const owner = byTool.get(tool.name);
-          if (owner && prevActions.has(owner.action)) byTool.delete(tool.name);
+      const newActions = new Set(executor.actions);
+      for (const action of executor.actions) {
+        const owner = byAction.get(action);
+        if (owner && owner !== executor.name && owner !== prev?.name) {
+          throw new ExecutorError('E_INTERNAL', `action "${action}" already owned by executor "${owner}"`);
         }
       }
-      // 复用 add 的冲突校验与写入（prev 已移除，同名不再拦截）。
-      return this.add(executor);
+      const prevActions = prev ? new Set(prev.actions) : new Set();
+      for (const tool of executor.tools ?? []) {
+        const existing = byTool.get(tool.name);
+        if (existing && !prevActions.has(existing.action)) {
+          throw new ExecutorError('E_INTERNAL', `tool "${tool.name}" already registered`);
+        }
+      }
+      // 校验全过：摘除 prev 中不再被新声明占用的映射，再整体写入。
+      if (prev) {
+        for (const action of prev.actions) {
+          if (byAction.get(action) === prev.name && !newActions.has(action)) byAction.delete(action);
+        }
+        for (const tool of prev.tools ?? []) {
+          if (!executor.tools?.some((t) => t.name === tool.name)) byTool.delete(tool.name);
+        }
+      }
+      byName.set(executor.name, executor);
+      for (const action of executor.actions) byAction.set(action, executor.name);
+      for (const tool of executor.tools ?? []) byTool.set(tool.name, tool);
+      return executor;
     },
 
     has(name) { return byName.has(name); },

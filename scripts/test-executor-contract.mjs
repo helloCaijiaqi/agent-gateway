@@ -94,6 +94,12 @@ test('registry: replace 同名替换（补扫合并装配）——旧映射清�
   });
   registry.add(memoryExecutorStub());
   assert.throws(() => registry.replace(thief), /already owned/, 'replace 不能覆盖其他 executor 的 action');
+  // 先验后删（2026-12-05 加固）：校验失败时旧条目原样保留，工具面无闪断。
+  assert.equal(registry.has('adapter-tools'), true, 'replace 失败后旧 executor 仍注册');
+  assert.equal(await registry.call('chat_wx_send_text', baseCtx).then((r) => r.from), 'v2', '旧 action 路由不受影响');
+  assert.equal(registry.actionForTool('chat_wx_send_text'), 'chat_wx_send_text', '旧 tool 映射保留');
+  assert.equal(registry.actionForTool('chat_qq_send_message'), 'chat_qq_send_message', '补装 tool 映射保留');
+  assert.equal(registry.supports('chat_wx_send_text'), true, '旧 action 声明保留');
 });
 
 test('registry: ctx 缺失 fail-closed，未知动作 E_UNSUPPORTED，executor 异常降级不外抛', async () => {
