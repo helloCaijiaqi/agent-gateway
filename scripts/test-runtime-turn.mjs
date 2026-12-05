@@ -249,6 +249,56 @@ test('turn-runner: prompt 被拒 → error 落盘，不炸进程', async () => {
   gateway.stop();
 });
 
+test('turn-runner: 空响应（无文本+usage=null+零工具）→ 退役会话重建重试成功', async () => {
+  const dsh = createFakeDsh();
+  const registry = createSessionRegistry({ presetsFor: PRESETS_FOR, dsh, chat: CHAT, file: null });
+  const gateway = createDshGateway({ dsh, turnTimeoutMs: CHAT.turnTimeoutMs });
+  const queue = createPromptQueue({});
+  const turns = createTurnStore({ file: null });
+  const runner = createTurnRunner({ config: { chat: CHAT }, dsh, registry, gateway, queue, turns, logger: () => {} });
+  gateway.start();
+
+  const record = baseRecord({ turnId: 'turn_empty1' });
+  const done = runner.submit(record);
+  await waitFor(() => dsh.state.prompts.length === 1);
+  const deadSession = dsh.state.prompts[0].sessionId;
+  // 模拟 mux 会话失活：completed 结束但无文本、无 usage、无工具调用（真实故障形态）。
+  dsh.finishTurn(deadSession, '');
+  await waitFor(() => dsh.state.prompts.length === 2, { timeoutMs: 5000 });
+  assert.notEqual(dsh.state.prompts[1].sessionId, deadSession, '重试轮必须用重建的新会话');
+  assert.ok(dsh.state.retired?.includes(deadSession), '失活会话已退役');
+  dsh.finishTurn(dsh.state.prompts[1].sessionId, '重建后正常回复');
+  const result = await done;
+  assert.equal(result.status, 'completed', '重试成功按正常完成');
+  assert.equal(result.text, '重建后正常回复');
+  assert.equal(turns.get('turn_empty1').status, 'completed');
+  gateway.stop();
+});
+
+test('turn-runner: 空响应重试后仍空 → E_EMPTY_RESPONSE，不再循环重建', async () => {
+  const dsh = createFakeDsh();
+  const registry = createSessionRegistry({ presetsFor: PRESETS_FOR, dsh, chat: CHAT, file: null });
+  const gateway = createDshGateway({ dsh, turnTimeoutMs: CHAT.turnTimeoutMs });
+  const queue = createPromptQueue({});
+  const turns = createTurnStore({ file: null });
+  const runner = createTurnRunner({ config: { chat: CHAT }, dsh, registry, gateway, queue, turns, logger: () => {} });
+  gateway.start();
+
+  const record = baseRecord({ turnId: 'turn_empty2' });
+  const done = runner.submit(record);
+  await waitFor(() => dsh.state.prompts.length === 1);
+  dsh.finishTurn(dsh.state.prompts[0].sessionId, '');
+  await waitFor(() => dsh.state.prompts.length === 2, { timeoutMs: 5000 });
+  dsh.finishTurn(dsh.state.prompts[1].sessionId, '');
+  const result = await done;
+  assert.equal(result.status, 'error');
+  assert.equal(result.error.code, 'E_EMPTY_RESPONSE');
+  assert.ok(result.degraded.includes('empty-response:retry-exhausted'));
+  assert.equal(dsh.state.prompts.length, 2, '恰好重试一次，不无限循环');
+  assert.equal(turns.get('turn_empty2').status, 'error');
+  gateway.stop();
+});
+
 test('turn-runner: 同会话连发三帧 → 排队中的中间帧被合并，末帧正常执行', async () => {
   const dsh = createFakeDsh();
   const registry = createSessionRegistry({ presetsFor: PRESETS_FOR, dsh, chat: CHAT, file: null });
@@ -334,6 +384,45 @@ test('turn-runner: 合成唤醒事件（kind=event、无 prompt）由网关合�
       .map((entry) => `${entry.kind}:${entry.status}`),
     ['wait:arrived'],
   );
+  gateway.stop();
+});
+
+test('turn-runner: 消歧锚定——快照条目带 messageId/userId 时注入 [msg:id] 与 (QQ号) 凭据（2026-12-05）', async () => {
+  const dsh = createFakeDsh();
+  const registry = createSessionRegistry({ presetsFor: PRESETS_FOR, dsh, chat: CHAT, file: null });
+  const gateway = createDshGateway({ dsh, turnTimeoutMs: CHAT.turnTimeoutMs });
+  const queue = createPromptQueue({});
+  const turns = createTurnStore({ file: null });
+  const runner = createTurnRunner({ config: { chat: CHAT }, dsh, registry, gateway, queue, turns, logger: () => {} });
+  gateway.start();
+
+  const record = baseRecord({
+    turnId: 'turn_anchor1',
+    envelope: {
+      platform: 'qq',
+      kind: 'event',
+      conversation: { kind: 'group', id: '1135183550' },
+      wake: { kind: 'user', status: 'arrived' },
+      message: { id: 'm-trigger', sender: { id: '2817824053', name: '测试员', roles: ['member'] }, text: '回我' },
+      snapshot: [
+        { at: '14:32', sender: '张三', text: '谁会修打印机', messageId: '99001', userId: '10001' },
+        { at: '14:33', sender: '李四', text: '我来试试', messageId: '99002', userId: '10002' },
+        { at: '14:34', sender: '合成条目', text: '无 id 降级' },
+      ],
+    },
+  });
+  const done = runner.submit(record);
+  await waitFor(() => dsh.state.prompts.length === 1);
+  const prompt = dsh.state.prompts[0].text;
+  assert.match(prompt, /\[msg:99001\]/, '快照条目带 [msg:id] 引用凭据');
+  assert.match(prompt, /张三\(10001\)：/, '发送者带 (QQ号) @ 凭据');
+  assert.match(prompt, /\[msg:99002\]/);
+  assert.doesNotMatch(prompt, /\[msg:\]\s*合成条目|合成条目：无 id 降级\s*\[msg/, '无 id 条目降级不渲染标签');
+  assert.match(prompt, /无 id 降级/, '降级条目仍正常渲染文本');
+  assert.match(prompt, /必须锚定/, '群聊快照头部含消歧规则');
+  dsh.finishTurn(dsh.state.prompts[0].sessionId, '好');
+  const result = await done;
+  assert.equal(result.status, 'completed');
   gateway.stop();
 });
 

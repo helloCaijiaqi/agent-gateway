@@ -50,6 +50,52 @@ test('registry: 注册、按 action 路由、重复注册拒绝', async () => {
   assert.throws(() => registry.add(other), /already owned/);
 });
 
+test('registry: replace 同名替换（补扫合并装配）——旧映射清除、新条目生效、跨 executor 冲突仍拒绝（2026-12-05）', async () => {
+  const registry = createExecutorRegistry();
+  const v1 = registerExecutor({
+    name: 'adapter-tools',
+    actions: ['chat_wx_send_text'],
+    tools: [{ name: 'chat_wx_send_text', description: 'wx 发送', action: 'chat_wx_send_text', inputSchema: { type: 'object' } }],
+    call: async () => ({ ok: true, from: 'v1' }),
+  });
+  registry.add(v1);
+  assert.equal(registry.actionForTool('chat_wx_send_text'), 'chat_wx_send_text');
+
+  // 合并版（现有 wx + 新 qq）整体替换。
+  const v2 = registerExecutor({
+    name: 'adapter-tools',
+    actions: ['chat_wx_send_text', 'chat_qq_send_message'],
+    tools: [
+      { name: 'chat_wx_send_text', description: 'wx 发送', action: 'chat_wx_send_text', inputSchema: { type: 'object' } },
+      { name: 'chat_qq_send_message', description: 'qq 发送', action: 'chat_qq_send_message', inputSchema: { type: 'object' } },
+    ],
+    call: async () => ({ ok: true, from: 'v2' }),
+  });
+  registry.replace(v2);
+  assert.equal(registry.has('adapter-tools'), true);
+  assert.equal(await registry.call('chat_wx_send_text', baseCtx).then((r) => r.from), 'v2', 'wx action 路由到新 executor');
+  assert.equal(await registry.call('chat_qq_send_message', baseCtx).then((r) => r.from), 'v2', '补装的 qq action 生效');
+  assert.equal(registry.actionForTool('chat_qq_send_message'), 'chat_qq_send_message', '新 tool 进清单');
+
+  // 不存在同名时 replace 等同 add。
+  const solo = registerExecutor({
+    name: 'web-search',
+    actions: ['chat_web_search'],
+    call: async () => ({ ok: true }),
+  });
+  registry.replace(solo);
+  assert.equal(registry.supports('chat_web_search'), true);
+
+  // 跨 executor 冲突仍拒绝（replace 不许抢别人的 action）。
+  const thief = registerExecutor({
+    name: 'adapter-tools',
+    actions: ['memory_recall'],
+    call: async () => ({ ok: true }),
+  });
+  registry.add(memoryExecutorStub());
+  assert.throws(() => registry.replace(thief), /already owned/, 'replace 不能覆盖其他 executor 的 action');
+});
+
 test('registry: ctx 缺失 fail-closed，未知动作 E_UNSUPPORTED，executor 异常降级不外抛', async () => {
   const registry = createExecutorRegistry();
   registry.add(memoryExecutorStub());

@@ -293,8 +293,13 @@ export async function main() {
           while (Date.now() < dl) {
             await new Promise((r) => setTimeout(r, config.memorySave.savePollMs));
             let data;
+            // status 声明必须在 try 外（2026-12-05 修复）：const 在 try 块内是块级作用域，
+            // :305 块外引用它 → 每次轮询拿到首个响应即抛 ReferenceError("status is
+            // not defined") → save 判失败 → 5s 退避重提交 → 连环 48s 提炼作业死循环
+            // 挤占 LLM 上游，DSH 回合卡死无回应（实测 attempt 212+）。
+            let status = null;
             try {
-              const status = await call('chat_job_status', { jobId });
+              status = await call('chat_job_status', { jobId });
               data = status?.data ?? status;
             } catch (error) {
               // 单次轮询调用失败不立即放弃：下一次轮询再试（memory 服务瞬态）。
@@ -378,6 +383,11 @@ export async function main() {
           skippedAdapters.push(adapter.id);
         }
       }
+      // 已装配 adapter 累积（2026-12-05 补扫合并装配）：初始成功 + 补扫成功的
+      // 都进这里；补扫每次用「全部已装配」重建 executor 整体替换（replace）——
+      // 修复补扫新建同名 executor 被 add 拒绝（executor already registered）、
+      // qq 工具面永久缺失（实测 chat_qq_* unknown tool，第 21 轮仍循环）。
+      const assembledAdapters = [...fetched];
       if (fetched.length > 0) {
         const adapterTools = createAdapterToolsExecutor({
           adapters: fetched,
@@ -390,21 +400,27 @@ export async function main() {
         logger(`adapter tools ready: ${adapterTools.tools.length} tools across ${fetched.length} adapter(s)`);
       }
       // 启动顺序竞态自愈（2026-11-28）：skipped 适配器（典型：bridge 尚未启动）
-      // 不再永久缺失——后台补扫已注册消费端，拉到清单即增量装配 executor
-      // （chat_<platform>_* 命名空间隔离无冲突；/v1/tools 实时汇总即时生效），
-      // 全部成功后自动停止。
+      // 不再永久缺失——后台补扫已注册消费端，拉到清单即合并装配（重建含全部
+      // 已装配 adapter 的 executor 后 replace，chat_<platform>_* 命名空间隔离
+      // 无冲突；/v1/tools 实时汇总即时生效），全部成功后自动停止。
       if (skippedAdapters.length > 0) {
         createAdapterManifestRetry({
           consumers: () => serviceRegistry?.consumers?.() ?? [],
           fetchManifest: fetchAdapterManifest,
           assemble: (adapter, manifest) => {
+            // 按 adapter.id 去重合并（重拉/重复补扫不产生重复条目）。
+            const merged = assembledAdapters.filter((entry) => entry.adapter.id !== adapter.id);
+            merged.push({ adapter, manifest });
             const ex = createAdapterToolsExecutor({
-              adapters: [{ adapter, manifest }],
+              adapters: merged,
               logger,
               deliver: deliverActionWithWs,
               returnPipeline: returnPipelineHook,
             });
-            executorRegistry.add(ex);
+            executorRegistry.replace(ex);
+            assembledAdapters.length = 0;
+            assembledAdapters.push(...merged);
+            logger(`adapter tools merged: ${ex.tools.length} tools across ${merged.length} adapter(s)（含补装 ${adapter.id}）`);
           },
           initialPending: skippedAdapters,
           timeoutMs: config.tools.manifestTimeoutMs,

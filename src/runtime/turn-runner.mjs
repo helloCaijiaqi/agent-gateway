@@ -99,9 +99,21 @@ function syntheticEventPrompt(envelope) {
   const snapshot = Array.isArray(envelope.snapshot) ? envelope.snapshot.slice(-20) : [];
   if (snapshot.length > 0) {
     lines.push('', kind === 'wait' ? '【等待期间的消息】' : '【最近的消息】');
+    // 消歧锚定规则（2026-12-05）：群聊多人说话时「回谁」必须自明——被顶走的
+    // 消息没有引用/@就无从对号。放在快照头部，模型读到 id 之前先读到规则。
+    if (conversation.kind === 'group') {
+      lines.push('（群里多人在说话时，回应对象不是最新一条消息就必须锚定：引用用 replyToMessageId=[msg:id] 里的 id，@用 (QQ号)。无歧义回复最新消息则不用。）');
+    }
     for (const entry of snapshot) {
       const at = typeof entry?.at === 'string' && entry.at ? `${entry.at} ` : '';
-      lines.push(`- ${at}${entry?.sender ?? ''}：${entry?.text ?? ''}`);
+      // 锚定凭据（2026-12-05 消歧锚定）：[msg:id] 是引用（replyToMessageId）凭据、
+      // (userId) 是 @（atUserId）凭据——回复对象的消息不紧挨着最新消息（被顶走/
+      // 中间插了别人的话）时必须用其一锚定，否则群里没人知道在回谁。快照条目缺
+      // id 的（旧 bridge、合成条目）优雅降级不渲染标签。
+      const msgTag = entry?.messageId != null && String(entry.messageId).trim() !== '' ? `[msg:${entry.messageId}] ` : '';
+      const uid = entry?.userId != null && String(entry.userId).trim() !== '' && String(entry.userId) !== String(entry?.sender ?? '')
+        ? `(${entry.userId})` : '';
+      lines.push(`- ${msgTag}${at}${entry?.sender ?? ''}${uid}：${entry?.text ?? ''}`);
     }
   }
   lines.push('', kind === 'user'
@@ -119,6 +131,10 @@ function fallbackPrompt(record) {
     `【平台消息】${where}`,
     `发送者：${message?.sender?.name ?? '未知'}（${message?.sender?.id ?? '?'}）`,
   ];
+  // 触发消息锚定凭据（2026-12-05 消歧锚定）：引用本条消息时 replyToMessageId 的值。
+  if (message?.id != null && String(message.id).trim() !== '') {
+    lines.push(`（本条消息 id=${message.id}，引用回复时 replyToMessageId 用它）`);
+  }
   // 会话窗口快照（wx 统一窗口模式）：注入触发消息之前的同会话上下文，
   // 让模型看到对方连发了什么/群里在聊什么。时间正序、排除触发消息自身。
   // 呈现格式对齐 qq 快照视图（compactModelMessage）：本地钟 HH:MM（跨天
@@ -282,6 +298,18 @@ export function createTurnRunner({
       if (droppedByPipeline) {
         turnResult = { v: 1, turnId, status: 'completed', actions: [], degraded: ['pipeline:dropped'] };
       } else {
+        // 空响应防御（2026-12-05）：mux 会话失活（如 DSH 侧手动归档）时连推理都
+        // 不执行——turn 以「completed + 无文本 + usage=null + 零工具调用」假完成
+        // （实测 4 连：prompt 发出后 1.4s 干净结束，usage=null，网关静默当正常，
+        // 群聊无回复）。判定到该形态 → retire 会话映射强制重建，重试一次；
+        // 二次仍空标 E_EMPTY_RESPONSE 明确报错，绝不静默。
+        // 潜水/思考轮不误伤：推理执行了 usage 必有值（thinking 也是 token），
+        // 历史 60 turn 实证「有文本+usage=null」为 0——usage=null 是推理未执行的
+        // 可靠证据；潜水节流发生在桥侧，到不了 turn 层。
+        let attempt = 0;
+        let emptyFinal = false;
+        let ended;
+        while (true) {
         // 顺序敏感：先注册等待者（见文件头第 1 条）。
         const awaited = gateway.awaitTurn(sessionId, { timeoutMs: config.chat.turnTimeoutMs });
 
@@ -302,28 +330,49 @@ export function createTurnRunner({
       if (bootstrapBlock && mailbox) {
         try { mailbox.update({ action: 'mark_initial_prompt_injected', sessionKey, source: 'system' }); } catch { /* 标记失败不阻断回合 */ }
       }
-      const ended = await awaited;
+      ended = await awaited;
       if (ended.status === 'timeout') {
         // 超时不等于 DSH 已停：必须显式取消，否则上一 turn 继续跑，下一 job 与它并发。
         await cancelTimedOutTurn({ dsh, sessionId, turnId, logger });
       }
+      if (toolHost) toolStats = toolHost.releaseTurn(turnId);
+      const emptyResponse = ended.status === 'completed' && !ended.text
+        && (ended.usage == null) && (toolStats?.calls ?? 0) === 0;
+      if (!emptyResponse) break;
+      if (attempt >= 1) {
+        emptyFinal = true;
+        logger(`turn ${turnId} 空响应重试后仍空（sessionKey=${sessionKey}），标 E_EMPTY_RESPONSE`);
+        break;
+      }
+      attempt += 1;
+      metrics?.inc('gateway_turn_empty_total', {});
+      logger(`turn ${turnId} 空响应（无文本+usage=null+零工具调用）→ 退役会话 ${sessionId} 重建重试`);
+      await registry.retire(sessionKey, `empty-response:${sessionId}`);
+      // 重建映射并重挂凭据/等待者：getOrCreate 内部 follow 幂等（见其注释）。
+      sessionId = await registry.getOrCreate(sessionKey);
+      logger(`turn ${turnId} session recreated: ${sessionId}`);
+      if (toolHost) toolHost.registerTurn({ turnId, turnToken: ctx.turnToken, sessionKey });
+        }
       turnResult = {
         v: 1,
         turnId,
-        status: ended.status,
+        status: emptyFinal ? 'error' : ended.status,
         text: ended.text,
         // provider usage 原样落盘（桥接 token 账本从 /v1/usage 读，不再看 mux）。
         usage: ended.usage ?? null,
         degraded: [
           ...gateway.pendingFor(sessionId).map((entry) => entry.kind),
           ...(assembledInfo?.fallback ? ['context:fallback'] : []),
+          ...(emptyFinal ? ['empty-response:retry-exhausted'] : []),
         ],
         // 非 completed 一律带 error：见 endedError 的注释（error:null 无法排查）。
-        ...(ended.status === 'completed' ? {} : { error: endedError(ended) }),
+        ...(emptyFinal
+          ? { error: { code: 'E_EMPTY_RESPONSE', message: '空响应（无文本/usage=null/零工具调用），会话退役重建重试后仍空' } }
+          : ended.status === 'completed' ? {} : { error: endedError(ended) }),
       };
       metrics?.inc('gateway_turn_total', { result: turnResult.status });
       metrics?.observe('gateway_turn_ms', now() - started, { result: turnResult.status });
-      if (toolHost) toolStats = toolHost.releaseTurn(turnId);
+      // （releaseTurn 已移入空响应判定前的循环内：二次调用会覆盖 toolStats。）
       }
     } catch (error) {
       if (toolHost) toolStats = toolHost.releaseTurn(turnId);

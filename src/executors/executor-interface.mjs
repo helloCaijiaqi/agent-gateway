@@ -116,6 +116,32 @@ export function createExecutorRegistry() {
       return executor;
     },
 
+    /**
+     * 同名替换（2026-12-05 补扫合并装配）：adapter-tools 补扫为「现有+新 adapter」
+     * 重建出同名 executor 后整体替换。语义：
+     * - 同名存在 → 移除旧条目占用的 name/action/tool 映射，复用 add 的冲突校验
+     *   （action/tool 被**其他** executor 占用仍拒绝，绝不静默覆盖）后写入新条目；
+     * - 不存在 → 等同 add()。
+     * 读路径（actionForTool/listTools/call）全走三张 Map，替换后即刻生效，
+     * 单线程事件循环内原子完成，无半装配窗口。
+     */
+    replace(executor) {
+      const prev = byName.get(executor.name);
+      if (prev) {
+        const prevActions = new Set(prev.actions);
+        byName.delete(executor.name);
+        for (const action of prev.actions) {
+          if (byAction.get(action) === executor.name) byAction.delete(action);
+        }
+        for (const tool of prev.tools ?? []) {
+          const owner = byTool.get(tool.name);
+          if (owner && prevActions.has(owner.action)) byTool.delete(tool.name);
+        }
+      }
+      // 复用 add 的冲突校验与写入（prev 已移除，同名不再拦截）。
+      return this.add(executor);
+    },
+
     has(name) { return byName.has(name); },
     get(name) { return byName.get(name) ?? null; },
     ownerOf(action) { return byAction.get(action) ?? null; },

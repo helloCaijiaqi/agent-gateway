@@ -144,7 +144,7 @@ export function createMediaSendExecutor({
     tools: [
       {
         name: 'chat_image_send',
-        description: '[写] 发送图片/表情：按 mediaId 或含义描述（query）从记忆里找到图片并发送；caption 是随图文字（可选）',
+        description: '[写] 发送图片/表情：按 mediaId 或含义描述（query）从记忆里找到图片并发送；caption 是随图文字（可选），replyToMessageId/atUserId 在同一气泡内合并引用/@（单条消息）。时机：①聊天情绪合适（玩梗/调侃/开心/无语）时配一张收藏表情——【多媒体】注入段 [|ma_xxx] 的 id 可直发；找表情先 chat_sticker_find（或本工具 query 语义检索）。②消歧（2026-12-05）：要回应的对象的消息不紧挨着最新一条（被顶走/中间插了别人的话）时，必须用 replyToMessageId（快照里那条消息的 [msg:id]）或 atUserId（发消息人的 QQ 号）锚定，否则群里没人知道你在回谁',
         action: 'chat_image_send',
         inputSchema: {
           type: 'object',
@@ -152,6 +152,10 @@ export function createMediaSendExecutor({
             mediaId: { type: 'string', pattern: '^ma_[0-9a-f]{12}$', description: MEDIA_ID_DESC },
             query: { type: 'string', maxLength: 120, description: '按含义检索（如「橘猫梗图」「开心表情」）；与 mediaId 二选一' },
             caption: { type: 'string', maxLength: 300, description: '随图发送的文字说明（可选）' },
+            // 锚定参数（2026-12-05 消歧）：bridge sendImageV2 段协议 [reply]+[at]+[image]+[caption]
+            // 单条合并；replyToMessageId 非零整数可负，bridge resolveReplyTargetV2 解析定位符。
+            replyToMessageId: { type: 'string', description: '可选，引用某条消息回复（注入快照 [msg:id] 里的 id）；回应的消息被顶走时用' },
+            atUserId: { type: 'string', description: '可选，@某人（其 QQ 号）；回应对象不是触发消息本人或群里多人在说话时用' },
           },
         },
       },
@@ -220,9 +224,17 @@ export function createMediaSendExecutor({
         if (!routed) {
           return { ok: false, degraded: true, code: 'E_PLATFORM', message: `${platform} 平台清单里没有 ${converted.action} 动作（bridge 未启用或未拉到清单）` };
         }
-        // caption 只对图片类有意义：塞进 args 由 bridge send_image 拼段；其它动作忽略。
+        // caption/锚定参数只对图片类有意义：塞进 args 由 bridge send_image 拼段
+        // （[reply]+[at]+[image]+[caption] 单条合并）；其它动作忽略。锚定 id 原样
+        // 透传字符串，非零整数/可负校验由 bridge 统一做（resolveReplyTargetV2）。
         const args = { ...converted.args };
         if (converted.action === 'send_image' && ctx.payload?.caption) args.caption = String(ctx.payload.caption).slice(0, 300);
+        if (converted.action === 'send_image' && ctx.payload?.replyToMessageId != null && String(ctx.payload.replyToMessageId).trim() !== '') {
+          args.replyToMessageId = String(ctx.payload.replyToMessageId).trim();
+        }
+        if (converted.action === 'send_image' && ctx.payload?.atUserId != null && String(ctx.payload.atUserId).trim() !== '') {
+          args.atUserId = String(ctx.payload.atUserId).trim();
+        }
         const delivery = await deliver({
           adapter: routed.adapter,
           action: converted.action,

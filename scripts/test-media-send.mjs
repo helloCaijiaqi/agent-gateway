@@ -197,3 +197,32 @@ test('media-send: chat_media_send 已退役（E_UNSUPPORTED 并指引新工具�
   assert.equal(result.code, 'E_UNSUPPORTED');
   assert.match(result.message, /chat_image_send/);
 });
+
+test('media-send: 消歧锚定参数透传——replyToMessageId/atUserId 随 send_image 下发（2026-12-05）', async () => {
+  const deliveries = [];
+  const { executor } = makeExecutor({
+    toolResults: [{ ok: true, data: { found: true, media: { mediaId: MEDIA_ID, kind: 'image', ref: REF, status: 'ready' } } }],
+    deliveries,
+  });
+  const result = await executor.call({
+    action: 'chat_image_send',
+    ctx: ctx({ mediaId: MEDIA_ID, caption: '梗图来了', replyToMessageId: '-12345', atUserId: '2817824053' }),
+  });
+  assert.equal(result.ok, true, `应发送成功，实际: ${JSON.stringify(result).slice(0, 200)}`);
+  const args = deliveries.at(-1).args;
+  assert.equal(args.replyToMessageId, '-12345', '引用 id 透传（负数 id 原样保字符串）');
+  assert.equal(args.atUserId, '2817824053', '@ QQ 号透传');
+  assert.equal(args.caption, '梗图来了', 'caption 与锚定参数同条合并');
+});
+
+test('media-send: 锚定参数空值降级——未传/空白不进 args（不污染 payload）', async () => {
+  const deliveries = [];
+  const { executor } = makeExecutor({
+    toolResults: [{ ok: true, data: { found: true, media: { mediaId: MEDIA_ID, kind: 'image', ref: REF, status: 'ready' } } }],
+    deliveries,
+  });
+  await executor.call({ action: 'chat_image_send', ctx: ctx({ mediaId: MEDIA_ID, replyToMessageId: '  ', atUserId: null }) });
+  const args = deliveries.at(-1).args;
+  assert.equal(args.replyToMessageId, undefined, '空白 replyToMessageId 不透传');
+  assert.equal(args.atUserId, undefined, 'null atUserId 不透传');
+});
