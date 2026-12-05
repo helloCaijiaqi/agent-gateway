@@ -455,7 +455,7 @@ export function createSessionSave({
           const msgId = item.messageId
             ? `qq:${item.messageId}`
             : `snap:${createHash('sha1').update(`${item.at ?? ''}|${senderId ?? ''}|${text}`).digest('hex').slice(0, 16)}`;
-          const parsedAt = Date.parse(item.at ?? '');
+          const parsedAt = parseSnapshotAt(item.at, Date.now(), envelope?.receivedAt);
           observe({
             sessionKey,
             msgId,
@@ -463,7 +463,7 @@ export function createSessionSave({
             senderId,
             name: typeof item.sender === 'string' ? item.sender : item.sender?.name,
             kind: 'episodic',
-            createdAt: Number.isFinite(parsedAt) ? parsedAt : undefined,
+            createdAt: parsedAt,
             // 快照条目的媒体：text 中出现的占位符 id → 信封清单项（id/kind/fileRef/url）
             ...(() => {
               const ids = [...text.matchAll(MEDIA_PLACEHOLDER_RE)].map((m) => m[2]);
@@ -553,4 +553,50 @@ export function createSessionSave({
     stop,
     stats,
   };
+}
+
+// 快照 at 解析（2026-12-05 ts-2001 修复）：桥侧唤醒快照的 at 是显示文本——跨天
+// `MM-DD HH:MM`、当天 `HH:MM`，均无年份（qq-model-view.js localStamp）；也有带年份
+// 的 `YYYY-MM-DD HH:MM` 形态。此前裸 Date.parse 触发 V8 legacy 解析的缺省年 2001
+// （35 条 raw 错位根因），Number.isFinite 无从拦截。此处显式归一：
+//  - 带年份 → 直接信任（仅挡未来 5min，时钟漂移容忍）
+//  - MM-DD HH:MM → 按当前年组装；结果在未来（年末跨年快照）回退一年
+//  - HH:MM → 按今天组装；未来（跨午夜快照）回退一天
+//  - epoch 数字/纯数字串 → 直接接受，但 <2020-01-01 视为解析垃圾回退
+//  - 其余形态 → 不猜，回退 fallbackMs（envelope.receivedAt）
+export function parseSnapshotAt(at, nowMs, fallbackMs) {
+  const fallback = Number.isFinite(fallbackMs) && fallbackMs > 0 ? fallbackMs : nowMs;
+  const futureGate = (v) => (v <= nowMs + 5 * 60_000 ? v : fallback);
+  if (typeof at === 'number') {
+    if (!Number.isFinite(at)) return fallback;
+    return at >= 1_577_836_800_000 ? futureGate(at) : fallback;
+  }
+  const s = String(at ?? '').trim();
+  if (!s) return fallback;
+  if (/^\d{12,16}$/.test(s)) return parseSnapshotAt(Number(s), nowMs, fallback);
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+  if (m) {
+    const v = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], m[6] ? +m[6] : 0).getTime();
+    return Number.isNaN(v) ? fallback : futureGate(v);
+  }
+  m = /^(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+  if (m) {
+    const base = new Date(nowMs);
+    const t = new Date(base.getFullYear(), +m[1] - 1, +m[2], +m[3], +m[4], m[5] ? +m[5] : 0);
+    let v = t.getTime();
+    if (v > nowMs + 5 * 60_000) {
+      t.setFullYear(t.getFullYear() - 1); // 年末跨年（12-31 快照 1-1 唤醒）
+      v = t.getTime();
+    }
+    return v <= nowMs + 5 * 60_000 ? v : fallback;
+  }
+  m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+  if (m) {
+    const base = new Date(nowMs);
+    const t = new Date(base.getFullYear(), base.getMonth(), base.getDate(), +m[1], +m[2], m[3] ? +m[3] : 0);
+    let v = t.getTime();
+    if (v > nowMs + 5 * 60_000) v -= 86_400_000; // 跨午夜：回退一天
+    return v <= nowMs + 5 * 60_000 ? v : fallback;
+  }
+  return fallback;
 }

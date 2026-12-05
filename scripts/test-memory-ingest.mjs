@@ -11,12 +11,37 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const { createSessionSave, encodeSessionKey } = await import(new URL('../src/runtime/memory-ingest.mjs', import.meta.url).href);
+const { createSessionSave, encodeSessionKey, parseSnapshotAt } = await import(new URL('../src/runtime/memory-ingest.mjs', import.meta.url).href);
 
 const SESSION = 'qq:group:123';
 const INBOUND = (msgId, text, extra = {}) => ({
   sessionKey: SESSION,
   envelope: { message: { id: msgId, text, sender: { id: '10001', name: 'Card', names: { nickname: '小明', card: '小明哥' }, ...extra.sender } }, receivedAt: 1_700_000_000_000, ...extra.envelope },
+});
+
+test('ingest: parseSnapshotAt —— 无年份显示文本显式归一，杜绝 V8 缺省年 2001（ts-2001 修复）', () => {
+  const now = new Date('2026-12-05T10:00:00').getTime();
+  const fb = new Date('2026-12-05T09:59:00').getTime(); // receivedAt 形态
+  const at = (y, mo, d, h, mi) => new Date(y, mo - 1, d, h, mi).getTime();
+  // 带年份：直接信任
+  assert.equal(parseSnapshotAt('2026-11-18 23:48', now, fb), at(2026, 11, 18, 23, 48));
+  // MM-DD HH:MM：按当前年（2026-11-28 在过去，正常归一）——修复前这里被 Date.parse 解析成 2001
+  assert.equal(parseSnapshotAt('11-28 10:22', now, fb), at(2026, 11, 28, 10, 22));
+  // MM-DD 跨年：12-31 23:50 相对 1-5 唤醒在未来 → 回退一年
+  const newYearNow = new Date('2027-01-05T10:00:00').getTime();
+  assert.equal(parseSnapshotAt('12-31 23:50', newYearNow, fb), at(2026, 12, 31, 23, 50));
+  // HH:MM 跨午夜：23:50 相对今天 00:05 在未来 → 回退一天
+  const midnightNow = new Date('2026-12-06T00:05:00').getTime();
+  assert.equal(parseSnapshotAt('23:50', midnightNow, fb), at(2026, 12, 5, 23, 50));
+  // epoch 数字：2001 年错位值 → fallback；正常值 → 原样
+  assert.equal(parseSnapshotAt(1_007_423_280_000, now, fb), fb);
+  assert.equal(parseSnapshotAt(1_794_000_000_000, now, fb), 1_794_000_000_000);
+  assert.equal(parseSnapshotAt('1794000000000', now, fb), 1_794_000_000_000);
+  // 无法识别形态 → fallback（绝不猜）
+  assert.equal(parseSnapshotAt('nonsense', now, fb), fb);
+  assert.equal(parseSnapshotAt(undefined, now, fb), fb);
+  // 无 fallback 时兜底 nowMs
+  assert.equal(parseSnapshotAt('nonsense', now), now);
 });
 
 test('ingest: 入站/出站观察归一为 save 记录（sender.names 拆分；出站 assistant 无 senderId）；无文本跳过', async () => {
